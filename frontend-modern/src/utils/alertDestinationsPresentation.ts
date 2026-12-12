@@ -281,22 +281,40 @@ const DELIVERY_FAILURE_CLASS_ORDER = [
   'unknown',
 ] as const;
 
-// Mirrors "What each failure cause means" in docs/ALERTING.md. Authentication,
-// configuration, rejected and TLS failures are not retried by Pulse
-// (NotificationFailureClass.Retryable), so their guidance says retrying
-// without a fix gets the same answer.
+// Mirrors NotificationFailureClass.Retryable in
+// internal/notifications/failure_class.go: these causes stop retrying as soon
+// as they are recognised. Any other class, including one the frontend does not
+// know yet, is retried by the backend.
+const DELIVERY_FAILURE_CLASSES_NOT_RETRIED: ReadonlySet<string> = new Set([
+  'authentication',
+  'configuration',
+  'rejected',
+  'tls',
+]);
+
+// For prose that names a single cause, outside the tagged list.
+const DELIVERY_FAILURE_NOT_RETRIED_SENTENCE =
+  'Pulse does not retry these on its own, and retrying without a fix gets the same answer.';
+
+export const ALERT_DESTINATIONS_DELIVERY_NOT_RETRIED_NOTE =
+  'Pulse stops retrying causes marked Not retried as soon as it recognises them, because sending the same thing again gets the same answer. Fix the cause before you retry.';
+
+// Mirrors "What each failure cause means" in docs/ALERTING.md. Like that
+// section, the card says once, beside the list, which causes Pulse stops
+// retrying (a Not retried tag plus ALERT_DESTINATIONS_DELIVERY_NOT_RETRIED_NOTE)
+// rather than repeating it in every cause's hint.
 const DELIVERY_FAILURE_CLASS_GUIDANCE: Record<string, string> = {
   authentication:
-    'Check destination credentials, tokens, and account permissions. Pulse does not retry these on its own, and retrying without a fix gets the same answer.',
+    'Check destination credentials, tokens, and account permissions.',
   rate_limited:
     'The provider asked Pulse to slow down. Repeated tests and retries make this worse, so wait before retrying.',
   connectivity:
     'DNS, a firewall, a refused connection, or a timeout between Pulse and the destination. Test reachability from the Pulse server or container, not from your browser.',
-  tls: 'Check certificate trust, expiry, and hostname, and that an https:// URL is not pointing at a plain HTTP server. Pulse does not retry these on its own, and retrying without a fix gets the same answer.',
+  tls: 'Check certificate trust, expiry, and hostname, and that an https:// URL is not pointing at a plain HTTP server.',
   configuration:
-    'Review the enabled destination configuration and required fields. For a trusted private receiver, add its range under Allowed Private IP Ranges for Webhooks in Settings → System → Network. Pulse does not retry these on its own, and retrying without a fix gets the same answer.',
+    'Review the enabled destination configuration and required fields. For a trusted private receiver, add its range under Allowed Private IP Ranges for Webhooks in Settings → System → Network.',
   rejected:
-    'The destination answered but refused the message, such as an HTTP 400 or 404, or a mail server refusing a recipient. Check the URL path, recipient, and any custom payload template. Pulse does not retry these on its own, and retrying without a fix gets the same answer.',
+    'The destination answered but refused the message, such as an HTTP 400 or 404, or a mail server refusing a recipient. Check the URL path, recipient, and any custom payload template.',
   server_error:
     'Check the destination service status and server logs. Retry retained deliveries once the service is available.',
   unknown:
@@ -311,6 +329,8 @@ export interface AlertDeliveryFailureBreakdownItem {
   label: string;
   count: number;
   guidance: string;
+  // True when Pulse stopped retrying this cause on its own.
+  notRetried: boolean;
 }
 
 export interface AlertDeliveryQueueMetric {
@@ -342,6 +362,7 @@ export function getAlertDestinationsDeliveryFailureBreakdown(
       count,
       guidance:
         DELIVERY_FAILURE_CLASS_GUIDANCE[failureClass] ?? DELIVERY_FAILURE_CLASS_GUIDANCE.unknown,
+      notRetried: DELIVERY_FAILURE_CLASSES_NOT_RETRIED.has(failureClass),
     }));
 }
 
@@ -468,7 +489,7 @@ export function getAlertDestinationsDeliveryHealthDescription(
   const dominant = getDominantDeliveryFailure(input);
   const windowDays = getFailureClassWindowDays(input.failureClassWindowDays);
   const diagnostic = dominant
-    ? `Most common terminal failure (${windowDays}d): ${dominant.label} (${dominant.count}). ${dominant.guidance}`
+    ? `Most common terminal failure (${windowDays}d): ${dominant.label} (${dominant.count}). ${dominant.guidance}${dominant.notRetried ? ` ${DELIVERY_FAILURE_NOT_RETRIED_SENTENCE}` : ''}`
     : 'Check each enabled destination and send a test.';
   return `${getAlertDestinationsDeliveryLeadSummary(input)} ${diagnostic} ${ALERT_DESTINATIONS_DELIVERY_RECOVERY_NOTE}`;
 }

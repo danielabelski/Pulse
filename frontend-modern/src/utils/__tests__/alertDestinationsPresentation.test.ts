@@ -287,7 +287,8 @@ describe('alertDestinationsPresentation', () => {
         label: 'Authentication failure',
         count: 3,
         guidance:
-          'Check destination credentials, tokens, and account permissions. Pulse does not retry these on its own, and retrying without a fix gets the same answer.',
+          'Check destination credentials, tokens, and account permissions.',
+        notRetried: true,
       },
       {
         failureClass: 'connectivity',
@@ -295,13 +296,15 @@ describe('alertDestinationsPresentation', () => {
         count: 1,
         guidance:
           'DNS, a firewall, a refused connection, or a timeout between Pulse and the destination. Test reachability from the Pulse server or container, not from your browser.',
+        notRetried: false,
       },
       {
         failureClass: 'tls',
         label: 'TLS failure',
         count: 1,
         guidance:
-          'Check certificate trust, expiry, and hostname, and that an https:// URL is not pointing at a plain HTTP server. Pulse does not retry these on its own, and retrying without a fix gets the same answer.',
+          'Check certificate trust, expiry, and hostname, and that an https:// URL is not pointing at a plain HTTP server.',
+        notRetried: true,
       },
     ]);
     expect(getAlertDestinationsDeliveryFailureBreakdown({ tls: 2 }, false)).toEqual([]);
@@ -392,30 +395,37 @@ describe('alert destinations delivery log copy', () => {
   });
 
   it('matches the published per-cause guidance and retry behaviour', () => {
-    const guidance = Object.fromEntries(
-      getAlertDestinationsDeliveryFailureBreakdown(
-        {
-          authentication: 1,
-          rate_limited: 1,
-          connectivity: 1,
-          tls: 1,
-          configuration: 1,
-          rejected: 1,
-          server_error: 1,
-          unknown: 1,
-        },
-        true,
-      ).map((item) => [item.failureClass, item.guidance]),
+    const breakdown = getAlertDestinationsDeliveryFailureBreakdown(
+      {
+        authentication: 1,
+        rate_limited: 1,
+        connectivity: 1,
+        tls: 1,
+        configuration: 1,
+        rejected: 1,
+        server_error: 1,
+        unknown: 1,
+      },
+      true,
     );
+    const guidance = Object.fromEntries(breakdown.map((item) => [item.failureClass, item.guidance]));
+    const notRetried = Object.fromEntries(breakdown.map((item) => [item.failureClass, item.notRetried]));
     // Pulse retries connectivity, rate limited, server error and unclassified
     // failures itself; the other four stop retrying when recognised.
-    const notRetried = 'Pulse does not retry these on its own';
+    // The card states that once beside the list, so no hint repeats it.
     for (const failureClass of ['authentication', 'configuration', 'rejected', 'tls']) {
-      expect(guidance[failureClass]).toContain(notRetried);
+      expect(notRetried[failureClass]).toBe(true);
     }
     for (const failureClass of ['rate_limited', 'connectivity', 'server_error', 'unknown']) {
-      expect(guidance[failureClass]).not.toContain(notRetried);
+      expect(notRetried[failureClass]).toBe(false);
     }
+    for (const hint of Object.values(guidance)) {
+      expect(hint).not.toContain('retrying without a fix');
+    }
+    // A cause the frontend does not know yet is retried by the backend.
+    expect(
+      getAlertDestinationsDeliveryFailureBreakdown({ future_cause: 1 }, true)[0].notRetried,
+    ).toBe(false);
     expect(guidance.rejected).toContain('HTTP 400 or 404');
     expect(guidance.rejected).toContain('URL path, recipient, and any custom payload template');
     expect(guidance.connectivity).toContain(
