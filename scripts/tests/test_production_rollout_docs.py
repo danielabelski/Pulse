@@ -230,7 +230,9 @@ class ProductionRolloutDocsTest(unittest.TestCase):
         self.assertIn("**Recent delivery activity** in **Alerts → Notifications** (`/alerts/notifications`)", text)
         self.assertIn("**Alerts → History** (`/alerts/history`)", text)
         self.assertNotIn("Recent delivery activity** in Alert History", text)
-        destinations_tab = (ROOT / "frontend-modern/src/features/alerts/tabs/DestinationsTab.tsx").read_text()
+        destinations_tab = (
+            ROOT / "frontend-modern/src/features/alerts/tabs/DestinationsTabContent.tsx"
+        ).read_text()
         self.assertIn("<AlertDeliveryLogCard", destinations_tab)
         alert_tabs = (ROOT / "frontend-modern/src/utils/alertTabsPresentation.ts").read_text()
         self.assertIn("ALERT_TAB_DESTINATIONS_LABEL = 'Notifications'", alert_tabs)

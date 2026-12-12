@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationsAPI, type NotificationHealth } from '@/api/notifications';
 import { notificationStore } from '@/stores/notifications';
 import { DEFAULT_LOCALE, setActiveLocale } from '@/i18n';
@@ -105,6 +105,10 @@ function degradedHealth(): NotificationHealth {
 }
 
 describe('DestinationsTab recovery while editing SMTP', () => {
+  beforeAll(async () => {
+    await import('../tabs/DestinationsTabContent');
+  });
+
   it('withdraws saved destination details and all editors during a failed read, then recovers explicitly', async () => {
     const [emailConfig, setEmailConfig] = createSignal(buildEmailConfig());
     const [appriseConfig, setAppriseConfig] = createSignal(buildAppriseConfig());
