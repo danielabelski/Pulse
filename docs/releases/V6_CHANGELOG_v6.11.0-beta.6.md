@@ -4,6 +4,14 @@ This changelog describes the changes since `v6.10.0`. Stable `v6.10.0` remains t
 
 ## Changes since v6.10.0
 
+- ci(e2e): recalibrate stable Playwright shard weights from 12 Dec runs (#6599)
+- Keep alert persistence, policy, and event-log diagnostics off locks (#6598)
+- Explain the type-wide alert delay in Help (#6597)
+- Keep alert diagnostics off evaluation locks and state transitions (#6594)
+- Serialize recovery migrations during first backup enrollment (#6592)
+- Separate the first MSP workspace label from the company name (#6591)
+- Release v6.11.0-beta.6 (#6590)
+- Clarify hosted MSP checkout and first client setup (#6589)
 - Report bundle budget overruns in exact gzip bytes (#6587)
 - Match delivery failure-cause guidance to the published Help (#6586)
 - Scan Go and npm dependencies for advisories daily (#6585)
