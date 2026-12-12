@@ -349,6 +349,10 @@ func (m *Manager) markActiveStateDegraded(cause error) {
 }
 
 func (m *Manager) writeActiveStateDegradedRecovery(alerts []*Alert, cause error, boundaries ...eventlog.JournalBoundary) error {
+	return m.writeActiveStateDegradedRecoveryWithDiagnostics(alerts, cause, nil, boundaries...)
+}
+
+func (m *Manager) writeActiveStateDegradedRecoveryWithDiagnostics(alerts []*Alert, cause error, diagnostics *notificationPolicyDiagnostics, boundaries ...eventlog.JournalBoundary) error {
 	envelope := activeStateRecoveryEnvelope{
 		SchemaVersion: activeStateRecoverySchemaVersion,
 		RecordedAt:    time.Now().UTC(),
@@ -387,7 +391,7 @@ func (m *Manager) writeActiveStateDegradedRecovery(alerts []*Alert, cause error,
 		// merge kept observations additively so omissions cannot delete rows.
 		envelope.Incomplete = true
 		envelope.SchemaVersion = activeStatePartialRecoverySchemaVersion
-		kept := activeAlertsWithinRecoveryFileLimit(envelope.Alerts, len(data))
+		kept := activeAlertsWithinRecoveryFileLimit(envelope.Alerts, len(data), diagnostics)
 		if len(kept) == len(envelope.Alerts) {
 			kept = []*Alert{}
 		}

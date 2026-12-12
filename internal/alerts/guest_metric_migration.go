@@ -145,9 +145,11 @@ type guestAlertMigrationDiagnostic struct {
 	oldTrackingKey, newTrackingKey string
 	resourceID, specID             string
 	matchCount                     int
+	eventLogs                      notificationPolicyDiagnostics
 }
 
 func (d guestAlertMigrationDiagnostic) emit() {
+	d.eventLogs.emit()
 	if d.matchCount == 0 {
 		return
 	}
@@ -236,16 +238,17 @@ func (m *Manager) migrateGuestAlertNoLock(storageKey, specID, kind, resourceID, 
 	applyCanonicalIdentity(matchedAlert, specID, kind)
 
 	if !m.setActiveAlertNoLock(storageKey, matchedAlert) {
-		m.recordAlertEvent(eventlog.TypeActiveRetired, previous, previous.ID, "identity-move-suppressed", "Previous active identity retired by suppressed guest migration.", nil)
+		m.recordAlertEventWithDiagnostics(eventlog.TypeActiveRetired, previous, previous.ID, "identity-move-suppressed", "Previous active identity retired by suppressed guest migration.", nil, &diagnostic.eventLogs)
 		return nil
 	}
 	m.moveAlertTrackingStateNoLock(oldTrackingKey, storageKey, matchedAlert)
-	m.recordAlertEvent(eventlog.TypeActiveMoved, matchedAlert, storageKey, "guest-node-migration", "Active alert identity moved with its guest; occurrence preserved.", map[string]string{"previousAlertId": effectiveAlertID(previous, matchedStorageKey)})
+	m.recordAlertEventWithDiagnostics(eventlog.TypeActiveMoved, matchedAlert, storageKey, "guest-node-migration", "Active alert identity moved with its guest; occurrence preserved.", map[string]string{"previousAlertId": effectiveAlertID(previous, matchedStorageKey)}, &diagnostic.eventLogs)
 
-	*diagnostic = guestAlertMigrationDiagnostic{
-		oldTrackingKey: oldTrackingKey, newTrackingKey: storageKey,
-		resourceID: resourceID, specID: specID, matchCount: matchCount,
-	}
+	diagnostic.oldTrackingKey = oldTrackingKey
+	diagnostic.newTrackingKey = storageKey
+	diagnostic.resourceID = resourceID
+	diagnostic.specID = specID
+	diagnostic.matchCount = matchCount
 
 	return matchedAlert
 }

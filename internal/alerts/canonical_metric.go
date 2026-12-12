@@ -363,7 +363,7 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 			}
 			m.recentAlerts[trackingKey] = alert
 			historyLog = m.historyManager.addAlertWithDeferredLog(*alert, false)
-			m.recordAlertEvent(eventlog.TypeFired, alert, storageKey, "metric-threshold", message, nil)
+			m.recordAlertEventWithDiagnostics(eventlog.TypeFired, alert, storageKey, "metric-threshold", message, nil, &dispatchLogs)
 
 			m.saveActiveAlertsAsync("canonical metric create")
 
@@ -446,9 +446,9 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 		shouldRenotify := false
 		if existingAlert.Acknowledged {
 		} else if m.shouldNotifyAfterCooldown(existingAlert) {
-			shouldRenotify = m.allowNotificationByRateLimit(trackingKey, existingAlert, "cooldown")
+			shouldRenotify = m.allowNotificationByRateLimit(trackingKey, existingAlert, "cooldown", &dispatchLogs)
 		} else if oldLevel != existingAlert.Level && existingAlert.Level == AlertLevelCritical {
-			shouldRenotify = m.allowNotificationByRateLimit(trackingKey, existingAlert, "critical-escalation")
+			shouldRenotify = m.allowNotificationByRateLimit(trackingKey, existingAlert, "critical-escalation", &dispatchLogs)
 		}
 
 		if shouldRenotify && (len(m.getAlertCallbacks()) > 0 || len(m.getAlertFiringCallbacks()) > 0) {

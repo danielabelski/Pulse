@@ -646,8 +646,12 @@ func (hm *HistoryManager) saveHistoryWithRetry(maxRetries int) error {
 	}
 
 	// Serialize all disk writes to prevent concurrent saves from overwriting each other
+	var diagnostics notificationPolicyDiagnostics
 	hm.saveMu.Lock()
-	defer hm.saveMu.Unlock()
+	defer func() {
+		hm.saveMu.Unlock()
+		diagnostics.emit()
+	}()
 
 	hm.mu.RLock()
 	snapshot := make([]HistoryEntry, len(hm.history))
@@ -667,14 +671,13 @@ func (hm *HistoryManager) saveHistoryWithRetry(maxRetries int) error {
 	backupCreated := false
 	if _, err := os.Stat(historyFile); err == nil {
 		if err := os.Remove(backupFile); err != nil && !os.IsNotExist(err) {
-			log.Warn().Err(err).Str("file", backupFile).Msg("Failed to remove existing backup file before save")
+			diagnostics.add("Failed to remove existing backup file before save", log.Warn().Err(err).Str("file", backupFile))
 		}
 		if err := os.Rename(historyFile, backupFile); err != nil {
-			log.Warn().
+			diagnostics.add("Failed to create backup file", log.Warn().
 				Err(err).
 				Str("source", historyFile).
-				Str("backup", backupFile).
-				Msg("Failed to create backup file")
+				Str("backup", backupFile))
 		} else {
 			backupCreated = true
 		}
@@ -687,11 +690,10 @@ func (hm *HistoryManager) saveHistoryWithRetry(maxRetries int) error {
 		if err := writeFileSynced(tempFile, data, 0644); err != nil {
 			lastErr = fmt.Errorf("failed to write temp history file: %w", err)
 			_ = os.Remove(tempFile)
-			log.Warn().
+			diagnostics.add("failed to write history file, will retry", log.Warn().
 				Err(lastErr).
 				Int("attempt", attempt).
-				Int("maxRetries", maxRetries).
-				Msg("failed to write history file, will retry")
+				Int("maxRetries", maxRetries))
 
 			// Exponential backoff: 100ms, 200ms, 400ms
 			if attempt < maxRetries {
@@ -704,11 +706,10 @@ func (hm *HistoryManager) saveHistoryWithRetry(maxRetries int) error {
 		if err := os.Rename(tempFile, historyFile); err != nil {
 			lastErr = fmt.Errorf("failed to replace history file with temp file: %w", err)
 			_ = os.Remove(tempFile)
-			log.Warn().
+			diagnostics.add("Failed to write history file, will retry", log.Warn().
 				Err(lastErr).
 				Int("attempt", attempt).
-				Int("maxRetries", maxRetries).
-				Msg("Failed to write history file, will retry")
+				Int("maxRetries", maxRetries))
 
 			// Exponential backoff: 100ms, 200ms, 400ms
 			if attempt < maxRetries {
@@ -719,11 +720,10 @@ func (hm *HistoryManager) saveHistoryWithRetry(maxRetries int) error {
 		}
 		if err := os.Chmod(historyFile, alertsFilePerm); err != nil {
 			lastErr = err
-			log.Warn().
+			diagnostics.add("Failed to harden history file permissions, will retry", log.Warn().
 				Err(err).
 				Int("attempt", attempt).
-				Int("maxRetries", maxRetries).
-				Msg("Failed to harden history file permissions, will retry")
+				Int("maxRetries", maxRetries))
 
 			if attempt < maxRetries {
 				backoff := time.Duration(100*(1<<uint(attempt-1))) * time.Millisecond
@@ -733,16 +733,16 @@ func (hm *HistoryManager) saveHistoryWithRetry(maxRetries int) error {
 		}
 
 		if err := syncDir(filepath.Dir(historyFile)); err != nil {
-			log.Warn().Err(err).Str("dir", filepath.Dir(historyFile)).Msg("Failed to sync history directory")
+			diagnostics.add("Failed to sync history directory", log.Warn().Err(err).Str("dir", filepath.Dir(historyFile)))
 		}
 
 		// Success - remove backup file now that we've successfully written
 		if backupCreated {
 			if err := os.Remove(backupFile); err != nil && !os.IsNotExist(err) {
-				log.Warn().Err(err).Str("file", backupFile).Msg("failed to remove backup file after successful save")
+				diagnostics.add("failed to remove backup file after successful save", log.Warn().Err(err).Str("file", backupFile))
 			}
 		}
-		log.Debug().Int("entries", len(snapshot)).Msg("saved alert history")
+		diagnostics.add("saved alert history", log.Debug().Int("entries", len(snapshot)))
 		return nil
 	}
 
@@ -754,14 +754,13 @@ func (hm *HistoryManager) saveHistoryWithRetry(maxRetries int) error {
 	if backupCreated {
 		if restoreErr := os.Rename(backupFile, historyFile); restoreErr != nil {
 			restoreErr = fmt.Errorf("restore backup file %s to %s: %w", backupFile, historyFile, restoreErr)
-			log.Error().Err(restoreErr).Msg("failed to restore backup after all write attempts failed")
+			diagnostics.add("failed to restore backup after all write attempts failed", log.Error().Err(restoreErr))
 		} else {
 			if err := syncDir(filepath.Dir(historyFile)); err != nil {
-				log.Warn().Err(err).Str("dir", filepath.Dir(historyFile)).Msg("Failed to sync history directory after restore")
+				diagnostics.add("Failed to sync history directory after restore", log.Warn().Err(err).Str("dir", filepath.Dir(historyFile)))
 			}
-			log.Info().Msg("restored backup after history save failure")
+			diagnostics.add("restored backup after history save failure", log.Info())
 		}
-		log.Info().Msg("Restored backup after history save failure")
 	}
 
 	return fmt.Errorf("historyManager.saveHistoryWithRetry: failed to write history file after %d attempts: %w", maxRetries, lastErr)
@@ -976,8 +975,6 @@ func (hm *HistoryManager) compactDuplicateEntries() (removed, remaining int) {
 // RemoveAlert removes a specific alert from history by ID
 func (hm *HistoryManager) RemoveAlert(alertID string) {
 	hm.mu.Lock()
-	defer hm.mu.Unlock()
-
 	removed := 0
 	for _, entry := range hm.history {
 		if entry.Alert.ID == alertID {
@@ -985,6 +982,7 @@ func (hm *HistoryManager) RemoveAlert(alertID string) {
 		}
 	}
 	if removed == 0 {
+		hm.mu.Unlock()
 		return
 	}
 
@@ -996,6 +994,7 @@ func (hm *HistoryManager) RemoveAlert(alertID string) {
 	}
 
 	hm.history = newHistory
+	hm.mu.Unlock()
 	log.Debug().Str("alertID", alertID).Msg("removed alert from history")
 }
 
