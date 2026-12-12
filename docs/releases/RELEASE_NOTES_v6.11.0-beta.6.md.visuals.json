@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "decision": "Select five focused screenshots covering Map, Machines VMs, chart placement, stale storage readings and backup coverage. Routes, labels and mock data were checked against HEAD. The backup availability comparison remains development-only in featureReleases.json, so its stable release highlight needs review. The capture plan has not been run in Playwright.",
+  "decision": "Select three focused captures for Map, Machines VMs and Workloads display options. The backup availability comparison remains development-only at HEAD, so it is excluded. Routes and locators were checked against source, integration tests and mock fixtures. Captures were not rendered.",
   "captures": [
     {
       "id": "infrastructure-map",
-      "title": "See how your infrastructure connects",
-      "description": "Map brings hosts, workloads, networks, storage and backups together in one interactive diagram.",
+      "title": "Explore your infrastructure on Map",
+      "description": "See how hosts, workloads, networks, storage and backups connect in one diagram.",
       "viewport": {
-        "width": 1600,
-        "height": 1050
+        "width": 1440,
+        "height": 900
       },
       "before": null,
       "after": {
@@ -22,7 +22,7 @@
         },
         "crop": {
           "kind": "testid",
-          "value": "infrastructure-map",
+          "value": "infrastructure-map-stage",
           "exact": true,
           "nth": 0
         }
@@ -30,30 +30,20 @@
       "section": "Highlights"
     },
     {
-      "id": "machines-vms",
-      "title": "Discover more virtual machines",
-      "description": "Machines now lists guests discovered by Pulse agents on Unraid, Libvirt/KVM and XCP-ng hosts.",
+      "id": "machines-virtual-machines",
+      "title": "Find agent-discovered virtual machines",
+      "description": "Machines now lists Unraid, Libvirt/KVM and XCP-ng guests alongside their hosts, resource usage and current state.",
       "viewport": {
-        "width": 1280,
-        "height": 800
+        "width": 1360,
+        "height": 850
       },
       "before": null,
       "after": {
         "route": "/standalone/vms",
-        "steps": [
-          {
-            "action": "wait",
-            "locator": {
-              "kind": "text",
-              "value": "kvm-app-prod-01",
-              "exact": true,
-              "nth": 0
-            }
-          }
-        ],
+        "steps": [],
         "ready": {
           "kind": "text",
-          "value": "xcp-gateway-01",
+          "value": "kvm-app-prod-01",
           "exact": true,
           "nth": 0
         },
@@ -67,87 +57,22 @@
       "section": "Highlights"
     },
     {
-      "id": "node-history-charts",
-      "title": "Reach performance charts sooner",
-      "description": "Proxmox node details put charts near the top, with time controls alongside the tabs.",
+      "id": "workloads-io-colouring",
+      "title": "Spot busy workloads by throughput",
+      "description": "Choose By rate in View to colour disk and network I/O values by throughput. The legend explains what each colour means.",
       "viewport": {
-        "width": 1440,
-        "height": 1000
+        "width": 1360,
+        "height": 960
       },
       "before": null,
       "after": {
         "route": "/proxmox/overview",
         "steps": [
           {
-            "action": "click",
-            "locator": {
-              "kind": "role",
-              "role": "button",
-              "name": "Expand details for",
-              "exact": false,
-              "nth": 0
-            }
-          }
-        ],
-        "ready": {
-          "kind": "testid",
-          "value": "guest-history-plot",
-          "exact": true,
-          "nth": 0
-        },
-        "crop": {
-          "kind": "testid",
-          "value": "node-drawer",
-          "exact": true,
-          "nth": 0
-        }
-      },
-      "section": "What's improved"
-    },
-    {
-      "id": "storage-stale-readings",
-      "title": "Spot storage readings that have gone stale",
-      "description": "Storage identifies affected sources so you can investigate missing updates before relying on older readings.",
-      "viewport": {
-        "width": 1100,
-        "height": 760
-      },
-      "before": null,
-      "after": {
-        "route": "/proxmox/storage",
-        "steps": [],
-        "ready": {
-          "kind": "testid",
-          "value": "storage-stale-notice-detail",
-          "exact": true,
-          "nth": 0
-        },
-        "crop": {
-          "kind": "testid",
-          "value": "storage-stale-notice",
-          "exact": true,
-          "nth": 0
-        }
-      },
-      "section": "Disks and storage"
-    },
-    {
-      "id": "backup-coverage-explanation",
-      "title": "Find out why a workload is unprotected",
-      "description": "Expand a workload in Backup Coverage to see why guest snapshots alone leave a gap in protection.",
-      "viewport": {
-        "width": 1440,
-        "height": 980
-      },
-      "before": null,
-      "after": {
-        "route": "/proxmox/backups/coverage?q=docs-portal-01&posture=unprotected",
-        "steps": [
-          {
             "action": "wait",
             "locator": {
-              "kind": "text",
-              "value": "Only guest snapshots",
+              "kind": "testid",
+              "value": "proxmox-guests-section",
               "exact": true,
               "nth": 0
             }
@@ -157,26 +82,47 @@
             "locator": {
               "kind": "role",
               "role": "button",
-              "name": "Expand details for docs-portal-01",
-              "exact": false,
+              "name": "View",
+              "exact": true,
+              "nth": 0
+            }
+          },
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "Bars",
+              "exact": true,
+              "nth": 0
+            }
+          },
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "By rate",
+              "exact": true,
               "nth": 0
             }
           }
         ],
         "ready": {
           "kind": "testid",
-          "value": "proxmox-coverage-detail",
+          "value": "io-rate-legend",
           "exact": true,
           "nth": 0
         },
         "crop": {
-          "kind": "testid",
-          "value": "proxmox-coverage-detail",
+          "kind": "role",
+          "role": "region",
+          "name": "View preferences",
           "exact": true,
           "nth": 0
         }
       },
-      "section": "Proxmox, PBS and backups"
+      "section": "What's improved"
     }
   ]
 }
