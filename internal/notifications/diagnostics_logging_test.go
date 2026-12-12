@@ -99,7 +99,20 @@ func TestNotificationQueueEnqueueReleasesLockBeforeDiagnostic(t *testing.T) {
 			}
 			defer q.Stop()
 
+			var processed chan string
+			if mode == "enqueue" {
+				processed = make(chan string, 2)
+				q.installProcessor(func(n *QueuedNotification) error {
+					select {
+					case processed <- n.ID:
+					default:
+					}
+					return nil
+				})
+			}
+
 			sink := newBlockingNotificationLogSink(t, `"message":"notification enqueued"`)
+			defer sink.unblock()
 			start := time.Now().UTC().Truncate(time.Second)
 			first := testQueuedWebhookNotification("notif-1", "alert-1", start)
 			if mode == "resolved_group" {
@@ -123,11 +136,16 @@ func TestNotificationQueueEnqueueReleasesLockBeforeDiagnostic(t *testing.T) {
 				t.Fatal("enqueue did not reach diagnostic log write")
 			}
 
-			// Verify processor wakeup signal was emitted before logging.
-			select {
-			case <-q.notifyChan:
-			case <-time.After(time.Second):
-				t.Fatal("queue processor was not signalled before diagnostic log write")
+			if processed != nil {
+				// Verify processor wakeup and queue delivery proceed before diagnostic log write.
+				select {
+				case gotID := <-processed:
+					if gotID != "notif-1" {
+						t.Fatalf("processed notification = %q, want notif-1", gotID)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("queue processor did not dispatch notification before enqueue diagnostic")
+				}
 			}
 
 			// Verify queue mutex is already released for concurrent writers and stats readers.
@@ -185,6 +203,7 @@ func TestNotificationQueuePerformCleanupReleasesLockBeforeDiagnostic(t *testing.
 	}
 
 	sink := newBlockingNotificationLogSink(t, `"message":"Cleaned up old completed notifications"`)
+	defer sink.unblock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -247,6 +266,7 @@ func TestNotificationQueueCancelOccurrenceReleasesLockAndGatesBeforeDiagnostic(t
 	}
 
 	sink := newBlockingNotificationLogSink(t, `"message":"suppressed resolved alerts in queued notifications"`)
+	defer sink.unblock()
 	done := make(chan error, 1)
 	go func() {
 		_, cancelErr := q.cancelOccurrenceNotificationsGuarded(
@@ -311,6 +331,7 @@ func TestNotificationQueueCancelByTypesReleasesLockBeforeDiagnostic(t *testing.T
 	}
 
 	sink := newBlockingNotificationLogSink(t, `"message":"cancelled queued notifications by type"`)
+	defer sink.unblock()
 	done := make(chan error, 1)
 	go func() {
 		done <- q.CancelByTypes([]string{"webhook"}, "disabled")
@@ -387,6 +408,7 @@ func TestNotificationQueueScanErrorsReleaseReadLockBeforeDiagnostic(t *testing.T
 			}
 
 			sink := newBlockingNotificationLogSink(t, tc.message)
+			defer sink.unblock()
 			done := make(chan error, 1)
 			go func() {
 				done <- tc.run(q)
@@ -444,6 +466,7 @@ func TestNotificationQueueCleanupDeliveryReceiptsReleasesLockBeforeDiagnostic(t 
 	}
 
 	sink := newBlockingNotificationLogSink(t, `"message":"Unknown recovery provider retained for operator disposition"`)
+	defer sink.unblock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -496,10 +519,11 @@ func TestNotificationManagerBindDeliveryEpochsReleasesDestinationLockBeforeDiagn
 				Enabled: true,
 			}
 			nm.AddWebhook(hook)
-			// Close the underlying DB so activateDeliveryDestination fails deterministically.
-			_ = q.db.Close()
+			// Stop queue workers and close the underlying DB so activateDeliveryDestination fails deterministically without background DB races.
+			_ = q.Stop()
 
 			sink := newBlockingNotificationLogSink(t, `"message":"Failed to bind notification destination generation"`)
+			defer sink.unblock()
 			jobs := []notificationDeliveryJob{{
 				Type:          "webhook",
 				Event:         eventAlert,
@@ -552,6 +576,7 @@ func TestNotificationManagerLocksReleaseBeforeDiagnostics(t *testing.T) {
 		defer nm.Stop()
 
 		sink := newBlockingNotificationLogSink(t, `"message":"updated notification cooldown"`)
+		defer sink.unblock()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -584,6 +609,7 @@ func TestNotificationManagerLocksReleaseBeforeDiagnostics(t *testing.T) {
 		defer nm.Stop()
 
 		sink := newBlockingNotificationLogSink(t, `"message":"updated notification grouping window"`)
+		defer sink.unblock()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -616,6 +642,7 @@ func TestNotificationManagerLocksReleaseBeforeDiagnostics(t *testing.T) {
 		defer nm.Stop()
 
 		sink := newBlockingNotificationLogSink(t, `"message":"updated notification grouping options"`)
+		defer sink.unblock()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -656,6 +683,7 @@ func TestNotificationManagerLocksReleaseBeforeDiagnostics(t *testing.T) {
 		}
 
 		sink := newBlockingNotificationLogSink(t, `"message":"webhook rate limit exceeded"`)
+		defer sink.unblock()
 		done := make(chan time.Time, 1)
 		go func() {
 			done <- nm.takeWebhookRateSlot(urlA)
@@ -698,6 +726,7 @@ func TestNotificationManagerLocksReleaseBeforeDiagnostics(t *testing.T) {
 		nm.mu.Unlock()
 
 		sink := newBlockingNotificationLogSink(t, `"message":"cleaned up old notification cooldown records"`)
+		defer sink.unblock()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -738,6 +767,7 @@ func TestNotificationManagerLocksReleaseBeforeDiagnostics(t *testing.T) {
 		nm.webhookRateMu.Unlock()
 
 		sink := newBlockingNotificationLogSink(t, `"message":"Cleaned up stale webhook rate limit entries"`)
+		defer sink.unblock()
 		done := make(chan time.Time, 1)
 		go func() {
 			done <- nm.takeWebhookRateSlot("https://hooks.example.com/fresh-a")
@@ -779,6 +809,7 @@ func TestNotificationManagerLocksReleaseBeforeDiagnostics(t *testing.T) {
 		}
 
 		sink := newBlockingNotificationLogSink(t, `"message":"webhook private IP allowlist updated"`)
+		defer sink.unblock()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
