@@ -443,7 +443,10 @@ does not prove that every reading is fresh. Missing or unavailable is not zero.
   cluster has stopped reporting. A separate **Some Ceph cluster collections
   failed.** banner flags collection errors, so a quiet cluster cannot hide a
   failed one. Each banner lists affected clusters and their **Last Ceph
-  reading**, when known. Both banners appear independently, hiding when
+  reading**, when known. When the displayed Ceph observation carries its own
+  timestamp, the warning banner, row, and drawer all date **Last Ceph reading**
+  from that observation rather than a separate Proxmox source timestamp. Both
+  banners appear independently, hiding when
   filters narrow to current-only clusters or live readings recover.
   Affected rows show **Stale data** beneath the cluster name on desktop and
   phones, moving stale **Healthy** or **Unknown** clusters out of **Healthy**
@@ -462,10 +465,19 @@ does not prove that every reading is fresh. Missing or unavailable is not zero.
   fresh Ceph readings arrive.
 - **Proxmox Backups** (`/proxmox/backups`) surfaces backend PVE and PBS poll
   staleness without hiding retained protection records or treating an optional
-  stale host agent as a backup failure when provider polling is healthy. A
-  page-level warning banner lists affected sources and ages
-  (`Backup telemetry is stale for <sources>. Protection status, job counts, and
-  restore points show the last values received before polling stopped.`),
+  stale host agent as a backup failure when provider polling is healthy. Two
+  independent page-level warning banners separate explicit collection failures
+  (**Some Proxmox backup collections failed.**: `Protection status, job counts,
+  and restore points for affected sources show the last values received before
+  polling failed. Check the affected Proxmox VE or PBS connections in Settings.`)
+  from silent staleness (**Some Proxmox backup readings are stale.**:
+  `Protection status, job counts, and restore points show the last values
+  received before polling stopped.`). Each banner lists affected sources under
+  `Last backup reading:`. Failed collections take their age only from the
+  provider's own reading timestamp (never from a linked host agent, showing
+  `(no reading time reported)` when absent). Stale sources with a longer
+  reported telemetry gap keep `(reported stale age: <age>)` visible alongside a
+  newer provider reading until the provider clock catches up.
   **Backup health** downgrades a green protected dot to amber with a
   `· Stale data` header cue while keeping counts and bars visible, **Backup
   jobs** adds `· Stale data` while preserving **Last 24h** pills and 14-day
