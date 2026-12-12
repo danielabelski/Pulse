@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
 import { Route, Router } from '@solidjs/router';
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -329,7 +329,7 @@ describe('AlertDeliveryHealthCard', () => {
     expect(breakdown).toHaveTextContent('Failure causes (last 7 days)');
     expect(breakdown).toHaveTextContent('Authentication failure');
     expect(breakdown).toHaveTextContent(
-      'Check destination credentials, tokens, and account permissions. Pulse does not retry these on its own, and retrying without a fix gets the same answer.',
+      'Check destination credentials, tokens, and account permissions.',
     );
     expect(breakdown).toHaveTextContent('Connectivity failure');
     expect(breakdown).toHaveTextContent(
@@ -337,8 +337,18 @@ describe('AlertDeliveryHealthCard', () => {
     );
     expect(breakdown).toHaveTextContent('TLS failure');
     expect(breakdown).toHaveTextContent(
-      'Check certificate trust, expiry, and hostname, and that an https:// URL is not pointing at a plain HTTP server. Pulse does not retry these on its own, and retrying without a fix gets the same answer.',
+      'Check certificate trust, expiry, and hostname, and that an https:// URL is not pointing at a plain HTTP server.',
     );
+    // Causes Pulse stops retrying carry a tag, and the reason is said once.
+    const rows = within(breakdown).getAllByRole('listitem');
+    const taggedLabels = rows
+      .filter((row) => within(row).queryByTestId('delivery-health-not-retried'))
+      .map((row) => row.textContent ?? '');
+    expect(taggedLabels.some((text) => text.startsWith('Authentication failure'))).toBe(true);
+    expect(taggedLabels.some((text) => text.startsWith('TLS failure'))).toBe(true);
+    expect(taggedLabels.some((text) => text.startsWith('Connectivity failure'))).toBe(false);
+    expect(within(breakdown).getAllByTestId('delivery-health-not-retried-note')).toHaveLength(1);
+    expect(breakdown.textContent?.match(/same answer/g)).toHaveLength(1);
   });
 
   it('hides stale failure breakdown and live queue counts when status becomes unavailable', () => {
