@@ -575,7 +575,14 @@ look like current protection:
   each source's last backup reading age (using provider `lastSeen` even without
   a separate backend stale detail string, disambiguating namesake sources with
   `(<instance>)` or `(PBS)` / `(PVE)`, and counting any remaining sources as
-  `more source` / `more sources`) without re-announcing the status region. Each
+  `more source` / `more sources`) without re-announcing the status region.
+  Failed collections date their last backup reading only from the provider's own
+  `lastSeen` timestamp, never from a linked host agent, and show
+  `(no reading time reported)` when no provider timestamp is present. When a
+  stale source has a longer reported telemetry gap than its recent provider
+  reading, the stale banner keeps `(reported stale age: <age>)` visible (and can
+  name one extra source when its longer gap would otherwise be hidden) until the
+  provider clock catches up. Each
   banner clears independently on live recovery and stays visible while **Backup
   servers** remain mounted during inventory failures or loading.
 - **Backup health and Backup jobs:** **Backup health** switches a green

@@ -786,6 +786,8 @@ class StaleReadingAndAgentHelpDocsTest(unittest.TestCase):
             "disambiguating namesake sources with `(<instance>)` or `(PBS)` / `(PVE)`",
             "`more source` / `more sources`",
             "without re-announcing the status region",
+            "Failed collections date their last backup reading only from the provider's own `lastSeen` timestamp, never from a linked host agent, and show `(no reading time reported)` when no provider timestamp is present.",
+            "keeps `(reported stale age: <age>)` visible (and can name one extra source when its longer gap would otherwise be hidden) until the provider clock catches up.",
             "stays visible while **Backup servers** remain mounted during inventory failures or loading",
             "**Backup health** switches a green protected verdict indicator to amber and adds `· Stale data`",
             "**Backup jobs** adds `· Stale data` in its header while keeping **Last 24h** pills and 14-day bars intact",
@@ -820,8 +822,12 @@ class StaleReadingAndAgentHelpDocsTest(unittest.TestCase):
             faq.split("### No data showing?\n", 1)[1].split("\n### ", 1)[0]
         )
         for phrase in (
+            "When the displayed Ceph observation carries its own timestamp, the warning banner, row, and drawer all date **Last Ceph reading** from that observation rather than a separate Proxmox source timestamp.",
             "**Proxmox Backups** (`/proxmox/backups`)",
-            "`Backup telemetry is stale for <sources>. Protection status, job counts, and restore points show the last values received before polling stopped.`",
+            "**Some Proxmox backup collections failed.**: `Protection status, job counts, and restore points for affected sources show the last values received before polling failed. Check the affected Proxmox VE or PBS connections in Settings.`",
+            "**Some Proxmox backup readings are stale.**: `Protection status, job counts, and restore points show the last values received before polling stopped.`",
+            "Failed collections take their age only from the provider's own reading timestamp (never from a linked host agent, showing `(no reading time reported)` when absent).",
+            "keep `(reported stale age: <age>)` visible alongside a newer provider reading until the provider clock catches up",
             "**Backup health** downgrades a green protected dot to amber with a `· Stale data` header cue",
             "**Backup jobs** adds `· Stale data` while preserving **Last 24h** pills and 14-day bars",
             "`Readings are stale.` in **Coverage** and `Source telemetry is stale.` in **By date**",
@@ -863,8 +869,20 @@ class StaleReadingAndAgentHelpDocsTest(unittest.TestCase):
             "export const hasStaleTextMatch =",
         ):
             self.assertIn(marker, staleness)
+        self.assertIn("data-failed-backup-sources", backups_table)
+        self.assertIn("Some Proxmox backup collections failed.", backups_table)
         self.assertIn("data-stale-backup-sources", backups_table)
         self.assertIn("Some Proxmox backup readings are stale.", backups_table)
+        self.assertIn("const resolveCollectionFailureAge =", staleness)
+        stale_summary = doc_text(
+            "frontend-modern/src/features/platformPage/staleSourceSummary.ts"
+        )
+        self.assertIn("(reported stale age: ", stale_summary)
+        ceph_model = doc_text(
+            "frontend-modern/src/features/proxmox/proxmoxCephClusterDrawerModel.ts"
+        )
+        self.assertIn("export const getCephReadingTime =", ceph_model)
+        self.assertIn("resource.ceph?.poolHealth?.observedAt", ceph_model)
         self.assertIn("sourceLabel: 'backup'", backups_table)
         self.assertIn("moreNoun: ['more source', 'more sources']", backups_table)
         self.assertIn('aria-live="off"', backups_table)
