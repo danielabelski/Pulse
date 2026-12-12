@@ -286,8 +286,7 @@ describe('alertDestinationsPresentation', () => {
         failureClass: 'authentication',
         label: 'Authentication failure',
         count: 3,
-        guidance:
-          'Check destination credentials, tokens, and account permissions.',
+        guidance: 'Check destination credentials, tokens, and account permissions.',
         notRetried: true,
       },
       {
@@ -408,8 +407,12 @@ describe('alert destinations delivery log copy', () => {
       },
       true,
     );
-    const guidance = Object.fromEntries(breakdown.map((item) => [item.failureClass, item.guidance]));
-    const notRetried = Object.fromEntries(breakdown.map((item) => [item.failureClass, item.notRetried]));
+    const guidance = Object.fromEntries(
+      breakdown.map((item) => [item.failureClass, item.guidance]),
+    );
+    const notRetried = Object.fromEntries(
+      breakdown.map((item) => [item.failureClass, item.notRetried]),
+    );
     // Pulse retries connectivity, rate limited, server error and unclassified
     // failures itself; the other four stop retrying when recognised.
     // The card states that once beside the list, so no hint repeats it.

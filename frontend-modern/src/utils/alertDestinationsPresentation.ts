@@ -304,8 +304,7 @@ export const ALERT_DESTINATIONS_DELIVERY_NOT_RETRIED_NOTE =
 // retrying (a Not retried tag plus ALERT_DESTINATIONS_DELIVERY_NOT_RETRIED_NOTE)
 // rather than repeating it in every cause's hint.
 const DELIVERY_FAILURE_CLASS_GUIDANCE: Record<string, string> = {
-  authentication:
-    'Check destination credentials, tokens, and account permissions.',
+  authentication: 'Check destination credentials, tokens, and account permissions.',
   rate_limited:
     'The provider asked Pulse to slow down. Repeated tests and retries make this worse, so wait before retrying.',
   connectivity:
