@@ -181,7 +181,7 @@ func (m *Manager) RaiseSystemAlertUnlessSuperseded(input SystemAlertInput, super
 	if m.historyManager != nil {
 		historyLog = m.historyManager.addAlertWithDeferredLog(*alert, false)
 	}
-	m.recordAlertEvent(eventlog.TypeFired, alert, alertID, "system-alert", input.Message, nil)
+	m.recordAlertEventWithDiagnostics(eventlog.TypeFired, alert, alertID, "system-alert", input.Message, nil, &dispatchLogs)
 	m.dispatchAlertLocked(alert, true, &dispatchLogs)
 	m.mu.Unlock()
 

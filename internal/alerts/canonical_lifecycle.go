@@ -589,7 +589,7 @@ func (m *Manager) evaluateCanonicalLifecycleAlert(params canonicalLifecycleAlert
 		if primary == reducer.EventRefired {
 			firedType = eventlog.TypeRefired
 		}
-		m.recordAlertEvent(firedType, alert, storageKey, matchReason, params.Message, nil)
+		m.recordAlertEventWithDiagnostics(firedType, alert, storageKey, matchReason, params.Message, nil, &dispatchLogs)
 
 		// Consume the recently-resolved entry for map hygiene and the
 		// new-occurrence history distinction; the reducer already decided
@@ -867,7 +867,7 @@ func (m *Manager) evaluateCanonicalStatefulAlert(params canonicalStatefulAlertPa
 				return result, true
 			}
 
-			m.recordAlertEvent(eventlog.TypeFired, alert, storageKey, matchReason, message, nil)
+			m.recordAlertEventWithDiagnostics(eventlog.TypeFired, alert, storageKey, matchReason, message, nil, &dispatchLogs)
 			if params.AddToHistory {
 				historyLog = m.historyManager.addAlertWithDeferredLog(*alert, hadResolvedOccurrence)
 			}

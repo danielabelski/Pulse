@@ -343,7 +343,7 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 				notificationReason = "supported-primary-ended"
 			}
 			if (newlyIndependent || becameCritical) && !existing.Acknowledged &&
-				m.allowNotificationByRateLimit(storageKey, existing, notificationReason) {
+				m.allowNotificationByRateLimit(storageKey, existing, notificationReason, &dispatchLogs) {
 				m.dispatchAlertLocked(existing, false, &dispatchLogs)
 			}
 			continue
@@ -357,7 +357,7 @@ func (m *Manager) SyncUnifiedResourceIncidents(resources []unifiedresources.Reso
 		}
 		m.recentAlerts[canonicalTrackingKeyForAlert(alert)] = alert
 		historyLogs = append(historyLogs, m.historyManager.addAlertWithDeferredLog(*alert, false))
-		m.recordAlertEvent(eventlog.TypeFired, alert, storageKey, "unified-incident", alert.Message, nil)
+		m.recordAlertEventWithDiagnostics(eventlog.TypeFired, alert, storageKey, "unified-incident", alert.Message, nil, &dispatchLogs)
 		m.dispatchAlertLocked(alert, false, &dispatchLogs)
 	}
 }
