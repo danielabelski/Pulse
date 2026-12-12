@@ -90,6 +90,13 @@ func testQueuedWebhookNotification(id, alertID string, start time.Time) *QueuedN
 	}
 }
 
+func stopNotificationQueue(t *testing.T, q *NotificationQueue) {
+	t.Helper()
+	if err := q.Stop(); err != nil {
+		t.Errorf("NotificationQueue.Stop: %v", err)
+	}
+}
+
 func TestNotificationQueueEnqueueReleasesLockBeforeDiagnostic(t *testing.T) {
 	for _, mode := range []string{"enqueue", "resolved_group"} {
 		t.Run(mode, func(t *testing.T) {
@@ -97,7 +104,7 @@ func TestNotificationQueueEnqueueReleasesLockBeforeDiagnostic(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewNotificationQueue: %v", err)
 			}
-			defer q.Stop()
+			defer stopNotificationQueue(t, q)
 
 			var processed chan string
 			if mode == "enqueue" {
@@ -192,7 +199,7 @@ func TestNotificationQueuePerformCleanupReleasesLockBeforeDiagnostic(t *testing.
 	if err != nil {
 		t.Fatalf("NewNotificationQueue: %v", err)
 	}
-	defer q.Stop()
+	defer stopNotificationQueue(t, q)
 
 	oldCompleted := time.Now().Add(-10 * 24 * time.Hour).Unix()
 	if _, err := q.db.Exec(`
@@ -258,7 +265,7 @@ func TestNotificationQueueCancelOccurrenceReleasesLockAndGatesBeforeDiagnostic(t
 	if err != nil {
 		t.Fatalf("NewNotificationQueue: %v", err)
 	}
-	defer q.Stop()
+	defer stopNotificationQueue(t, q)
 
 	start := time.Now().UTC().Truncate(time.Second)
 	if err := q.Enqueue(testQueuedWebhookNotification("cancel-1", "alert-cancel", start)); err != nil {
@@ -323,7 +330,7 @@ func TestNotificationQueueCancelByTypesReleasesLockBeforeDiagnostic(t *testing.T
 	if err != nil {
 		t.Fatalf("NewNotificationQueue: %v", err)
 	}
-	defer q.Stop()
+	defer stopNotificationQueue(t, q)
 
 	start := time.Now().UTC().Truncate(time.Second)
 	if err := q.Enqueue(testQueuedWebhookNotification("type-cancel-1", "alert-type", start)); err != nil {
@@ -397,7 +404,7 @@ func TestNotificationQueueScanErrorsReleaseReadLockBeforeDiagnostic(t *testing.T
 			if err != nil {
 				t.Fatalf("NewNotificationQueue: %v", err)
 			}
-			defer q.Stop()
+			defer stopNotificationQueue(t, q)
 
 			now := time.Now().Unix()
 			if _, err := q.db.Exec(`
@@ -449,7 +456,7 @@ func TestNotificationQueueCleanupDeliveryReceiptsReleasesLockBeforeDiagnostic(t 
 	if err != nil {
 		t.Fatalf("NewNotificationQueue: %v", err)
 	}
-	defer q.Stop()
+	defer stopNotificationQueue(t, q)
 
 	oldDelivered := time.Now().Add(-10 * 24 * time.Hour)
 	if err := q.recordDeliveryReceipt("alert-old", oldDelivered.Add(-time.Minute), "webhook:wh-1", oldDelivered, 2, "epoch-1"); err != nil {
