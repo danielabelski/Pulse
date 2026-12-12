@@ -249,9 +249,9 @@ func cidrContainsUnspecifiedIP(ipNet *net.IPNet) bool {
 // pre-validated networks (from ParseAllowedPrivateCIDRs).
 func (n *NotificationManager) ApplyAllowedPrivateCIDRs(cidrsString string, nets []*net.IPNet) {
 	n.allowedPrivateMu.Lock()
-	defer n.allowedPrivateMu.Unlock()
-
 	n.allowedPrivateNets = nets
+	n.allowedPrivateMu.Unlock()
+
 	if len(nets) == 0 {
 		log.Info().Msg("webhook private IP allowlist cleared - all private IPs blocked")
 	} else {

@@ -616,48 +616,52 @@ func (n *NotificationManager) checkWebhookRateLimit(webhookURL string) bool {
 // takeWebhookRateSlot reports the reset time when no slot was available.
 // A zero time means one slot was consumed.
 func (n *NotificationManager) takeWebhookRateSlot(webhookURL string) time.Time {
-	n.webhookRateMu.Lock()
-	defer n.webhookRateMu.Unlock()
-
 	now := time.Now()
-	n.cleanupWebhookRateLimitsLocked(now)
+	n.webhookRateMu.Lock()
+	cleaned, remaining := n.cleanupWebhookRateLimitsLocked(now)
 	limit, exists := n.webhookRateLimits[webhookURL]
 
-	if !exists {
+	var resetAt time.Time
+	var exceededCount int
+	switch {
+	case !exists:
 		// First time sending to this webhook
 		n.webhookRateLimits[webhookURL] = &webhookRateLimit{
 			lastSent:  now,
 			sentCount: 1,
 		}
-		return time.Time{}
-	}
-
-	// Check if we're still in the rate limit window
-	if now.Sub(limit.lastSent) > WebhookRateLimitWindow {
+	case now.Sub(limit.lastSent) > WebhookRateLimitWindow:
 		// Window expired, reset counter
 		limit.lastSent = now
 		limit.sentCount = 1
-		return time.Time{}
+	case limit.sentCount >= WebhookRateLimitMax:
+		exceededCount = limit.sentCount
+		resetAt = limit.lastSent.Add(WebhookRateLimitWindow)
+	default:
+		// Increment counter and allow
+		limit.sentCount++
 	}
+	n.webhookRateMu.Unlock()
 
-	// Still in window, check if we've exceeded the limit
-	if limit.sentCount >= WebhookRateLimitMax {
+	if cleaned > 0 {
+		log.Debug().
+			Int("cleaned", cleaned).
+			Int("remaining", remaining).
+			Msg("Cleaned up stale webhook rate limit entries")
+	}
+	if !resetAt.IsZero() {
 		log.Warn().
 			Str("webhookURL", RedactWebhookURLSecrets(webhookURL)).
-			Int("sentCount", limit.sentCount).
+			Int("sentCount", exceededCount).
 			Dur("window", WebhookRateLimitWindow).
 			Msg("webhook rate limit exceeded")
-		return limit.lastSent.Add(WebhookRateLimitWindow)
 	}
-
-	// Increment counter and allow
-	limit.sentCount++
-	return time.Time{}
+	return resetAt
 }
 
-func (n *NotificationManager) cleanupWebhookRateLimitsLocked(now time.Time) {
+func (n *NotificationManager) cleanupWebhookRateLimitsLocked(now time.Time) (int, int) {
 	if now.Sub(n.webhookRateCleanup) < WebhookRateLimitWindow {
-		return
+		return 0, 0
 	}
 
 	cutoff := now.Add(-WebhookRateLimitWindow)
@@ -669,13 +673,7 @@ func (n *NotificationManager) cleanupWebhookRateLimitsLocked(now time.Time) {
 		}
 	}
 	n.webhookRateCleanup = now
-
-	if cleaned > 0 {
-		log.Debug().
-			Int("cleaned", cleaned).
-			Int("remaining", len(n.webhookRateLimits)).
-			Msg("Cleaned up stale webhook rate limit entries")
-	}
+	return cleaned, len(n.webhookRateLimits)
 }
 
 // sendWebhookRequest sends the actual webhook request
