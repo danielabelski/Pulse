@@ -6,6 +6,7 @@ import type { NotificationQueueHealth } from '@/api/notifications';
 import { Button, ButtonLink } from '@/components/shared/Button';
 import { Card } from '@/components/shared/Card';
 import {
+  ALERT_DESTINATIONS_DELIVERY_NOT_RETRIED_NOTE,
   ALERT_DESTINATIONS_DELIVERY_RECOVERY_NOTE,
   getAlertDestinationsDeliveryConfirmCancelLabel,
   getAlertDestinationsDeliveryDismissConfirmLabel,
@@ -351,12 +352,28 @@ export function AlertDeliveryHealthCard(props: AlertDeliveryHealthCardProps) {
                       <span class="rounded-sm bg-red-100 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-red-800 dark:bg-red-900/40 dark:text-red-200">
                         {item.count}
                       </span>
+                      <Show when={item.notRetried}>
+                        <span
+                          class="rounded-sm border border-border px-1.5 py-0.5 text-[11px] font-medium text-base-content"
+                          data-testid="delivery-health-not-retried"
+                        >
+                          Not retried
+                        </span>
+                      </Show>
                     </span>
                     <span class="text-xs leading-relaxed text-muted">{item.guidance}</span>
                   </li>
                 )}
               </For>
             </ul>
+            <Show when={failureBreakdown().some((item) => item.notRetried)}>
+              <p
+                class="mt-2 border-t border-border-subtle pt-2 text-xs leading-relaxed text-muted"
+                data-testid="delivery-health-not-retried-note"
+              >
+                {ALERT_DESTINATIONS_DELIVERY_NOT_RETRIED_NOTE}
+              </p>
+            </Show>
           </div>
         </Show>
 
