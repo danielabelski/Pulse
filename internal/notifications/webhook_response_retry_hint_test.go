@@ -49,6 +49,27 @@ func TestReadWebhookResponsePropagatesRetryAfterAndDiscordResetHeader(t *testing
 				wantOK:     true,
 			},
 			{
+				name:       "429 RateLimit-Reset Unix epoch fallback computes remaining delay",
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"Ratelimit-Reset": {"1795251645.2"}},
+				want:       46 * time.Second,
+				wantOK:     true,
+			},
+			{
+				name:       "429 RateLimit-Reset clamps far-future Unix epoch at 15m",
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"Ratelimit-Reset": {"1795255200"}},
+				want:       maxNotificationRetryAfter,
+				wantOK:     true,
+			},
+			{
+				name:       "429 RateLimit-Reset ignores past Unix epoch",
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"Ratelimit-Reset": {"1795251500"}},
+				want:       0,
+				wantOK:     false,
+			},
+			{
 				name:       "429 Unix epoch X-RateLimit-Reset fallback",
 				statusCode: http.StatusTooManyRequests,
 				headers:    http.Header{"X-Ratelimit-Reset": {"1795251645.2"}},

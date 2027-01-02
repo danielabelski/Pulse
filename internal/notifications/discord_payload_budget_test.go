@@ -24,13 +24,23 @@ func discordLimitViolation(body []byte) string {
 		Embeds   []struct {
 			Title       string  `json:"title"`
 			Description string  `json:"description"`
+			URL         *string `json:"url"`
 			Timestamp   *string `json:"timestamp"`
 			Footer      *struct {
-				Text string `json:"text"`
+				Text    string  `json:"text"`
+				IconURL *string `json:"icon_url"`
 			} `json:"footer"`
 			Author *struct {
-				Name string `json:"name"`
+				Name    string  `json:"name"`
+				URL     *string `json:"url"`
+				IconURL *string `json:"icon_url"`
 			} `json:"author"`
+			Thumbnail *struct {
+				URL string `json:"url"`
+			} `json:"thumbnail"`
+			Image *struct {
+				URL string `json:"url"`
+			} `json:"image"`
 			Fields []struct {
 				Name  string `json:"name"`
 				Value string `json:"value"`
@@ -47,6 +57,9 @@ func discordLimitViolation(body []byte) string {
 	if count(message.Content) > discordContentLimit {
 		return "content too long"
 	}
+	if strings.TrimSpace(message.Content) == "" && len(message.Embeds) == 0 {
+		return "empty message: no content or embeds"
+	}
 	if len(message.Embeds) > discordEmbedsLimit {
 		return "too many embeds"
 	}
@@ -57,6 +70,9 @@ func discordLimitViolation(body []byte) string {
 		}
 		if count(embed.Description) > discordEmbedDescriptionLimit {
 			return fmt.Sprintf("embeds[%d].description too long (%d)", i, count(embed.Description))
+		}
+		if embed.URL != nil && !isValidPagerDutyHTTPURL(*embed.URL) {
+			return fmt.Sprintf("embeds[%d].url invalid: %q", i, *embed.URL)
 		}
 		if embed.Timestamp != nil {
 			if *embed.Timestamp == "" || strings.TrimSpace(*embed.Timestamp) != *embed.Timestamp {
@@ -71,13 +87,28 @@ func discordLimitViolation(body []byte) string {
 			if strings.TrimSpace(embed.Footer.Text) == "" || count(embed.Footer.Text) > discordFooterTextLimit {
 				return fmt.Sprintf("embeds[%d].footer.text invalid", i)
 			}
+			if embed.Footer.IconURL != nil && !isValidPagerDutyHTTPURL(*embed.Footer.IconURL) {
+				return fmt.Sprintf("embeds[%d].footer.icon_url invalid", i)
+			}
 			total += count(embed.Footer.Text)
 		}
 		if embed.Author != nil {
 			if strings.TrimSpace(embed.Author.Name) == "" || count(embed.Author.Name) > discordAuthorNameLimit {
 				return fmt.Sprintf("embeds[%d].author.name invalid", i)
 			}
+			if embed.Author.URL != nil && !isValidPagerDutyHTTPURL(*embed.Author.URL) {
+				return fmt.Sprintf("embeds[%d].author.url invalid", i)
+			}
+			if embed.Author.IconURL != nil && !isValidPagerDutyHTTPURL(*embed.Author.IconURL) {
+				return fmt.Sprintf("embeds[%d].author.icon_url invalid", i)
+			}
 			total += count(embed.Author.Name)
+		}
+		if embed.Thumbnail != nil && !isValidPagerDutyHTTPURL(embed.Thumbnail.URL) {
+			return fmt.Sprintf("embeds[%d].thumbnail.url invalid", i)
+		}
+		if embed.Image != nil && !isValidPagerDutyHTTPURL(embed.Image.URL) {
+			return fmt.Sprintf("embeds[%d].image.url invalid", i)
 		}
 		if len(embed.Fields) > discordEmbedFieldsLimit {
 			return fmt.Sprintf("embeds[%d] has too many fields", i)
@@ -90,6 +121,11 @@ func discordLimitViolation(body []byte) string {
 				return fmt.Sprintf("embeds[%d].fields[%d].value invalid (%q)", i, j, field.Name)
 			}
 			total += count(field.Name) + count(field.Value)
+		}
+		if strings.TrimSpace(embed.Title) == "" && strings.TrimSpace(embed.Description) == "" &&
+			len(embed.Fields) == 0 && embed.Footer == nil && embed.Author == nil &&
+			embed.Thumbnail == nil && embed.Image == nil {
+			return fmt.Sprintf("embeds[%d] is empty", i)
 		}
 	}
 	if total > discordMessageEmbedTextLimit {
@@ -302,8 +338,9 @@ func TestDiscordGroupedRecoveryCountsWholeEntries(t *testing.T) {
 func TestFitDiscordPayloadLeavesAcceptablePayloadsByteIdentical(t *testing.T) {
 	t.Parallel()
 	payloads := []string{
-		`{"username":"Pulse Monitoring","embeds":[{"title":"Pulse Alert: Warning","description":"CPU <90%> & rising","fields":[{"name":"Node","value":"pve1","inline":true}],"color":15105570}]}`,
+		`{"username":"Pulse Monitoring","embeds":[{"title":"Pulse Alert: Warning","url":"https://pulse.example.test/alerts","description":"CPU <90%> & rising","fields":[{"name":"Node","value":"pve1","inline":true}],"color":15105570}]}`,
 		`{"content":"plain text only"}`,
+		`{"content":"plain text with empty embeds","embeds":[]}`,
 		`not json at all`,
 		`["an","array"]`,
 		`{"embeds":[{"fields":[{"name":"Count","value":3}]}],"big":12345678901234567890}`,
@@ -384,6 +421,33 @@ func TestFitDiscordPayloadEnforcesEveryDocumentedLimit(t *testing.T) {
 	third := decoded["embeds"].([]any)[2].(map[string]any)
 	if third["timestamp"] != "2026-12-19T19:00:00Z" {
 		t.Fatalf("padded valid timestamp = %#v, want trimmed RFC3339", third["timestamp"])
+	}
+
+	// Blank/non-HTTP embed URLs and empty embeds/messages must be sanitized.
+	urlAndEmptyCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "strips invalid embed, author, footer, thumbnail, and image URLs",
+			raw:  `{"embeds":[{"title":"Alert","url":"","author":{"name":"Pulse","url":"ftp://bad","icon_url":" "},"footer":{"text":"Footer","icon_url":"javascript:x"},"thumbnail":{"url":""},"image":{"url":"not-a-url"}}]}`,
+		},
+		{
+			name: "drops wholly empty embed after field cleanup and supplies fallback content",
+			raw:  `{"content":"   ","embeds":[{"fields":[{"name":"","value":"x"}],"thumbnail":{"url":""}}]}`,
+		},
+		{
+			name: "supplies fallback content for blank message without embeds",
+			raw:  `{"content":""}`,
+		},
+	}
+	for _, tc := range urlAndEmptyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := fitDiscordPayload([]byte(tc.raw))
+			if violation := discordLimitViolation(got); violation != "" {
+				t.Fatalf("fitted Discord payload rejected: %s\nbody: %s", violation, got)
+			}
+		})
 	}
 }
 

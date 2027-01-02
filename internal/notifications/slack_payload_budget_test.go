@@ -28,6 +28,32 @@ func validateSlackWebhookPayload(raw []byte) error {
 		}
 	}
 
+	validateButton := func(loc string, elem map[string]any) error {
+		if t, _ := elem["type"].(string); t != "button" {
+			return nil
+		}
+		if rawURL, hasURL := elem["url"]; hasURL {
+			if u, ok := rawURL.(string); !ok || !isValidPagerDutyHTTPURL(u) {
+				return fmt.Errorf("%s button url invalid: %#v", loc, rawURL)
+			}
+		}
+		textObj, ok := elem["text"].(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s button missing text object", loc)
+		}
+		if t, _ := textObj["type"].(string); t != "plain_text" {
+			return fmt.Errorf("%s button text.type must be plain_text", loc)
+		}
+		if _, hasVerbatim := textObj["verbatim"]; hasVerbatim {
+			return fmt.Errorf("%s button plain_text must not include verbatim", loc)
+		}
+		txt, _ := textObj["text"].(string)
+		if strings.TrimSpace(txt) == "" || utf8.RuneCountInString(txt) > slackButtonTextLimit {
+			return fmt.Errorf("%s button text invalid (%d chars)", loc, utf8.RuneCountInString(txt))
+		}
+		return nil
+	}
+
 	validateBlocks := func(path string, blocks []any) error {
 		if len(blocks) == 0 {
 			return fmt.Errorf("%s must not be empty", path)
@@ -99,6 +125,32 @@ func validateSlackWebhookPayload(raw []byte) error {
 						if utf8.RuneCountInString(txt) > slackSectionFieldTextLimit {
 							return fmt.Errorf("%s[%d].fields[%d] exceeds %d chars (%d)", path, i, j, slackSectionFieldTextLimit, utf8.RuneCountInString(txt))
 						}
+					}
+				}
+				if rawAcc, hasAcc := block["accessory"]; hasAcc {
+					acc, ok := rawAcc.(map[string]any)
+					if !ok {
+						return fmt.Errorf("%s[%d] section accessory is not an object", path, i)
+					}
+					if err := validateButton(fmt.Sprintf("%s[%d].accessory", path, i), acc); err != nil {
+						return err
+					}
+				}
+			case "actions":
+				elems, ok := block["elements"].([]any)
+				if !ok || len(elems) == 0 {
+					return fmt.Errorf("%s[%d] actions elements empty", path, i)
+				}
+				if len(elems) > slackActionsElementsLimit {
+					return fmt.Errorf("%s[%d] actions has %d elements (max %d)", path, i, len(elems), slackActionsElementsLimit)
+				}
+				for j, rawElem := range elems {
+					elemObj, ok := rawElem.(map[string]any)
+					if !ok {
+						return fmt.Errorf("%s[%d].elements[%d] is not an object", path, i, j)
+					}
+					if err := validateButton(fmt.Sprintf("%s[%d].elements[%d]", path, i, j), elemObj); err != nil {
+						return err
 					}
 				}
 			case "context":
@@ -307,6 +359,18 @@ func TestFitSlackPayloadFixesInvalidBlockShapesAndEmptyAttachments(t *testing.T)
 		{
 			name: "empty attachments array triggers Pulse Alert fallback",
 			raw:  `{"text":"   ","attachments":[],"blocks":null}`,
+		},
+		{
+			name: "initially blank text without blocks triggers Pulse Alert fallback",
+			raw:  `{"text":""}`,
+		},
+		{
+			name: "empty attachment object without text triggers Pulse Alert fallback",
+			raw:  `{"attachments":[{}]}`,
+		},
+		{
+			name: "invalid button URL in section accessory and actions block sanitized",
+			raw:  `{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"CPU high"},"accessory":{"type":"button","text":{"type":"plain_text","text":"View"},"url":""}},{"type":"actions","elements":[{"type":"button","text":{"type":"plain_text","text":"Bad"},"url":"ftp://bad"},{"type":"button","text":{"type":"mrkdwn","text":"` + strings.Repeat("V", 90) + `","verbatim":true},"url":"https://pulse.example.test/a"}]},{"type":"actions","elements":[{"type":"button","text":{"type":"plain_text","text":"OnlyBad"},"url":""}]}]}`,
 		},
 	}
 	for _, tc := range cases {

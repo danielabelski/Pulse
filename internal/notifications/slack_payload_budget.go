@@ -26,6 +26,8 @@ const (
 	slackSectionFieldTextLimit = 2000
 	slackContextElementsLimit  = 10
 	slackContextTextLimit      = 3000
+	slackActionsElementsLimit  = 25
+	slackButtonTextLimit       = 75
 	slackTextLimit             = 40000
 	slackTruncationMarker      = "…"
 	slackGroupedOmissionBuffer = 40
@@ -149,43 +151,29 @@ func fitSlackPayload(payload []byte) []byte {
 	}
 
 	changed := false
-
 	if text, ok := body["text"].(string); ok {
 		if cut, truncated := truncateSlackText(text, slackTextLimit); truncated {
-			body["text"] = cut
-			changed = true
+			body["text"], changed = cut, true
 		}
 	}
-
-	if fitSlackBlocksField(body) {
-		changed = true
-	}
-
-	if rawAttachments, hasAttachments := body["attachments"]; hasAttachments {
-		if attachments, ok := rawAttachments.([]any); ok {
-			for _, rawAtt := range attachments {
-				if att, ok := rawAtt.(map[string]any); ok && fitSlackBlocksField(att) {
-					changed = true
-				}
-			}
-			if len(attachments) == 0 {
-				delete(body, "attachments")
-				changed = true
-			}
-		} else {
+	changed = fitSlackBlocksField(body) || changed
+	if rawAtts, exists := body["attachments"]; exists {
+		if _, ok := rawAtts.([]any); !ok {
 			delete(body, "attachments")
 			changed = true
+		} else if _, attChanged := fitWebhookObjectListKey(body, "attachments", 0, false, true, func(att map[string]any) (bool, bool) {
+			return true, fitSlackBlocksField(att)
+		}); attChanged {
+			changed = true
 		}
 	}
-
-	// If fitting left no blocks or renderable attachments, ensure top-level
-	// text is non-empty so Slack does not reject the payload with no_text.
-	if changed && !hasSlackRenderableContent(body) {
+	// Ensure top-level text is non-empty whenever no blocks or renderable
+	// attachments exist so Slack does not reject the payload with no_text.
+	if !hasSlackRenderableContent(body) {
 		if text, _ := body["text"].(string); strings.TrimSpace(text) == "" {
-			body["text"] = "Pulse Alert"
+			body["text"], changed = "Pulse Alert", true
 		}
 	}
-
 	if !changed {
 		return payload
 	}
@@ -200,21 +188,12 @@ func fitSlackBlocksField(container map[string]any) bool {
 	if !exists {
 		return false
 	}
-	blocks, ok := rawBlocks.([]any)
-	if !ok {
+	if _, ok := rawBlocks.([]any); !ok {
 		delete(container, "blocks")
 		return true
 	}
-	fitted, changed := fitSlackBlocks(blocks)
-	if !changed {
-		return false
-	}
-	if len(fitted) == 0 {
-		delete(container, "blocks")
-	} else {
-		container["blocks"] = fitted
-	}
-	return true
+	_, changed := fitWebhookObjectListKey(container, "blocks", slackBlocksLimit, false, true, fitSlackBlock)
+	return changed
 }
 
 func hasSlackRenderableContent(body map[string]any) bool {
@@ -242,62 +221,26 @@ func hasSlackRenderableContent(body map[string]any) bool {
 	return false
 }
 
-func fitSlackBlocks(blocks []any) ([]any, bool) {
-	if len(blocks) == 0 {
-		return blocks, true
-	}
-
-	changed := false
-	kept := make([]any, 0, len(blocks))
-	for _, raw := range blocks {
-		block, ok := raw.(map[string]any)
-		if !ok {
-			kept = append(kept, raw)
-			continue
-		}
-		keep, blockChanged := fitSlackBlock(block)
-		changed = changed || blockChanged || !keep
-		if keep {
-			kept = append(kept, block)
-		}
-	}
-	if len(kept) > slackBlocksLimit {
-		kept = kept[:slackBlocksLimit]
-		changed = true
-	}
-	return kept, changed
-}
-
-func fitSlackObjectList(items []any, maxItems, textLimit int, shouldFitText func(map[string]any) bool) ([]any, bool) {
-	changed := false
-	kept := make([]any, 0, len(items))
-	for _, raw := range items {
-		obj, ok := raw.(map[string]any)
-		if !ok {
-			kept = append(kept, raw)
-			continue
-		}
-		if shouldFitText != nil && !shouldFitText(obj) {
-			kept = append(kept, obj)
-			continue
-		}
-		valid, itemChanged := fitSlackTextObject(obj, textLimit)
-		changed = changed || itemChanged || !valid
-		if valid {
-			kept = append(kept, obj)
-		}
-	}
-	if len(kept) > maxItems {
-		kept = kept[:maxItems]
-		changed = true
-	}
-	return kept, changed
-}
-
 func isSlackContextTextElement(obj map[string]any) bool {
 	elemType, _ := obj["type"].(string)
 	_, hasTextKey := obj["text"]
 	return elemType == "mrkdwn" || elemType == "plain_text" || hasTextKey
+}
+
+func fitSlackPlainTextObject(obj map[string]any, limit int) (bool, bool) {
+	valid, changed := fitSlackTextObject(obj, limit)
+	if !valid {
+		return false, true
+	}
+	if t, _ := obj["type"].(string); t != "plain_text" {
+		obj["type"] = "plain_text"
+		changed = true
+	}
+	if _, hasVerbatim := obj["verbatim"]; hasVerbatim {
+		delete(obj, "verbatim")
+		changed = true
+	}
+	return true, changed
 }
 
 func fitSlackBlock(block map[string]any) (keep bool, changed bool) {
@@ -307,19 +250,7 @@ func fitSlackBlock(block map[string]any) (keep bool, changed bool) {
 		if !ok {
 			return false, true
 		}
-		valid, textChanged := fitSlackTextObject(textObj, slackHeaderTextLimit)
-		if !valid {
-			return false, true
-		}
-		if t, _ := textObj["type"].(string); t != "plain_text" {
-			textObj["type"] = "plain_text"
-			textChanged = true
-		}
-		if _, hasVerbatim := textObj["verbatim"]; hasVerbatim {
-			delete(textObj, "verbatim")
-			textChanged = true
-		}
-		return true, textChanged
+		return fitSlackPlainTextObject(textObj, slackHeaderTextLimit)
 
 	case "section":
 		hasValidText := false
@@ -337,47 +268,69 @@ func fitSlackBlock(block map[string]any) (keep bool, changed bool) {
 				changed = true
 			}
 		}
-
 		hasValidFields := false
 		if rawFields, exists := block["fields"]; exists {
-			if fields, ok := rawFields.([]any); ok {
-				keptFields, fieldsChanged := fitSlackObjectList(fields, slackSectionFieldsLimit, slackSectionFieldTextLimit, nil)
-				changed = changed || fieldsChanged
-				if len(keptFields) == 0 {
-					delete(block, "fields")
-					changed = true
-				} else {
-					if len(keptFields) != len(fields) {
-						block["fields"] = keptFields
-						changed = true
-					}
-					hasValidFields = true
-				}
-			} else {
+			if _, ok := rawFields.([]any); !ok {
 				delete(block, "fields")
+				changed = true
+			} else {
+				nonEmpty, fieldsChanged := fitWebhookObjectListKey(block, "fields", slackSectionFieldsLimit, false, true, func(obj map[string]any) (bool, bool) {
+					return fitSlackTextObject(obj, slackSectionFieldTextLimit)
+				})
+				hasValidFields, changed = nonEmpty, changed || fieldsChanged
+			}
+		}
+		if rawAcc, exists := block["accessory"]; exists {
+			if acc, ok := rawAcc.(map[string]any); ok {
+				keepAcc, accChanged := fitSlackInteractiveElement(acc)
+				changed = changed || accChanged
+				if !keepAcc {
+					delete(block, "accessory")
+					changed = true
+				}
+			} else if rawAcc == nil {
+				delete(block, "accessory")
 				changed = true
 			}
 		}
 		return hasValidText || hasValidFields, changed || (!hasValidText && !hasValidFields)
 
+	case "actions":
+		if _, ok := block["elements"].([]any); !ok {
+			return false, true
+		}
+		return fitWebhookObjectListKey(block, "elements", slackActionsElementsLimit, false, true, fitSlackInteractiveElement)
+
 	case "context":
-		elements, ok := block["elements"].([]any)
-		if !ok {
+		if _, ok := block["elements"].([]any); !ok {
 			return false, true
 		}
-		keptElements, elemsChanged := fitSlackObjectList(elements, slackContextElementsLimit, slackContextTextLimit, isSlackContextTextElement)
-		if len(keptElements) == 0 {
-			return false, true
-		}
-		if len(keptElements) != len(elements) {
-			block["elements"] = keptElements
-			elemsChanged = true
-		}
-		return true, elemsChanged
+		return fitWebhookObjectListKey(block, "elements", slackContextElementsLimit, false, true, func(obj map[string]any) (bool, bool) {
+			if !isSlackContextTextElement(obj) {
+				return true, false
+			}
+			return fitSlackTextObject(obj, slackContextTextLimit)
+		})
 
 	default:
 		return true, false
 	}
+}
+
+func fitSlackInteractiveElement(elem map[string]any) (bool, bool) {
+	if elemType, _ := elem["type"].(string); elemType != "button" {
+		return true, false
+	}
+	if rawURL, hasURL := elem["url"]; hasURL {
+		if u, ok := rawURL.(string); !ok || !isValidPagerDutyHTTPURL(u) {
+			return false, true
+		}
+	}
+	textObj, ok := elem["text"].(map[string]any)
+	if !ok {
+		return false, true
+	}
+	return fitSlackPlainTextObject(textObj, slackButtonTextLimit)
 }
 
 func fitSlackTextObject(obj map[string]any, limit int) (valid bool, changed bool) {
