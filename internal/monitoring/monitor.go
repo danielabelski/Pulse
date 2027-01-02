@@ -1695,6 +1695,15 @@ type agentProfileCacheEntry struct {
 
 const agentProfileCacheTTL = 60 * time.Second
 
+// backupPollCyclePeriod is how often backups are read without a fixed interval.
+func (m *Monitor) backupPollCyclePeriod() time.Duration {
+	backupCycles := m.config.BackupPollingCycles
+	if backupCycles <= 0 {
+		backupCycles = 10
+	}
+	return time.Duration(backupCycles) * m.effectivePVEPollingInterval()
+}
+
 // shouldRunBackupPoll determines whether a backup polling cycle should execute.
 // Returns whether polling should run, a human-readable skip reason, and the timestamp to record.
 func (m *Monitor) shouldRunBackupPoll(last time.Time, now time.Time) (bool, string, time.Time) {
@@ -1715,15 +1724,10 @@ func (m *Monitor) shouldRunBackupPoll(last time.Time, now time.Time) (bool, stri
 		return true, "", now
 	}
 
-	backupCycles := m.config.BackupPollingCycles
-	if backupCycles <= 0 {
-		backupCycles = 10
-	}
-
 	// Each connection polls on its own adaptive schedule, so it can go a long
 	// time without running on a cycle that happens to be a multiple of
 	// backupCycles. Measure the cycles from its own last backup poll instead.
-	period := time.Duration(backupCycles) * m.effectivePVEPollingInterval()
+	period := m.backupPollCyclePeriod()
 	if last.IsZero() || now.Sub(last) >= period {
 		return true, "", now
 	}
@@ -1948,6 +1952,13 @@ func checkContainerizedTempMonitoring() {
 			"See documentation for hardening recommendations.")
 }
 
+// logUnreadableAgentRecord explains why monitoring does not start. Pulse does
+// not continue without the record, because it would then accept reports from
+// agents that were removed or replaced.
+func logUnreadableAgentRecord(path string, err error) {
+	log.Error().Err(err).Str("file", path).Msg("Nothing is being monitored and no alerts are sent, because a file Pulse needs to recognize its agents is damaged or unreadable. Restore the file from a backup. Without a backup, move it out of the data folder; agents you removed earlier can then report again. Restart Pulse afterwards")
+}
+
 // New creates a new Monitor instance
 func New(cfg *config.Config) (*Monitor, error) {
 	if cfg == nil {
@@ -1956,10 +1967,12 @@ func New(cfg *config.Config) (*Monitor, error) {
 
 	hostContinuityStore := config.NewHostContinuityStore(cfg.DataPath, nil)
 	if err := hostContinuityStore.LoadError(); err != nil {
+		logUnreadableAgentRecord(filepath.Join(cfg.DataPath, "host_continuity.json"), err)
 		return nil, fmt.Errorf("load host continuity lifecycle journal: %w", err)
 	}
 	dockerReportOrderStore := config.NewDockerReportOrderStore(cfg.DataPath, nil)
 	if err := dockerReportOrderStore.LoadError(); err != nil {
+		logUnreadableAgentRecord(filepath.Join(cfg.DataPath, "docker_report_order.json"), err)
 		return nil, fmt.Errorf("load Docker report order journal: %w", err)
 	}
 	// An unreadable record only loses carried PBS job failures; PBS reports
