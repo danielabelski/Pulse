@@ -35,6 +35,18 @@ WEIGHTS = {
     for package in PACKAGES
 }
 PR_WEIGHT_PREFIX = "# PR_WEIGHT "
+# Under GOMAXPROCS=2, Go defaults -test.parallel to 2. Wait-heavy slices
+# (bash/curl/timer subprocesses in installtests; mock servers and timers in
+# monitoring) overlap those waits without raising the GOMAXPROCS=2 CPU bound.
+SLICE_PARALLEL = {
+    "scripts/installtests": 6,
+    "internal/monitoring": 4,
+}
+
+
+def slice_parallel_flags(package: str) -> list[str]:
+    parallel = SLICE_PARALLEL.get(package)
+    return [f"-test.parallel={parallel}"] if parallel else []
 
 
 def source_tests(output: str) -> list[str]:
@@ -170,7 +182,7 @@ def main() -> int:
         # before execing a child command, which leaks SIG_IGN to tests and their
         # non-interactive shell subprocesses (breaking SIGINT trap tests).
         binary_command = [str(binary), "-test.paniconexit0", "-test.v=test2json",
-                          "-test.timeout=50m", *binary_filters]
+                          "-test.timeout=50m", *slice_parallel_flags(args.package), *binary_filters]
         converter_command = ["go", "tool", "test2json", "-t", "-p", MODULE + args.package]
         print(f"{args.package} slice {args.index}/{args.count}: {len(selected)} of {len(names)} roots "
               f"({selected[0]} .. {selected[-1]})", flush=True)
