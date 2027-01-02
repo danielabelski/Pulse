@@ -162,36 +162,64 @@ sleep 300
 SH
 chmod +x "${hanging_npm}"
 
-started=$(date +%s)
-NPM_AUDIT_ATTEMPT_TIMEOUT=1 NPM_AUDIT_MAX_SECONDS=10 \
-  run_case "a hung audit is stopped at the per-attempt limit" 1 \
-  "${hanging_npm}" true "was stopped" "could not reach the advisory endpoint"
-elapsed=$(( $(date +%s) - started ))
-if [ "${elapsed}" -gt 30 ]; then
-  echo "FAIL: hung audit took ${elapsed}s; the per-attempt limit did not bound it"
-  failures=$((failures + 1))
-else
-  echo "ok: hung audit bounded in ${elapsed}s"
-fi
+# Run the three independent hanging-endpoint timeout cases concurrently so
+# each still exercises its real 1s/3s deadline without stacking wall-clock waits.
+(
+  failures=0
+  started=$(date +%s)
+  NPM_AUDIT_ATTEMPT_TIMEOUT=1 NPM_AUDIT_MAX_SECONDS=10 \
+    run_case "a hung audit is stopped at the per-attempt limit" 1 \
+    "${hanging_npm}" true "was stopped" "could not reach the advisory endpoint"
+  elapsed=$(( $(date +%s) - started ))
+  if [ "${elapsed}" -gt 30 ]; then
+    echo "FAIL: hung audit took ${elapsed}s; the per-attempt limit did not bound it"
+    failures=$((failures + 1))
+  else
+    echo "ok: hung audit bounded in ${elapsed}s"
+  fi
+  exit "${failures}"
+) > "${WORK_DIR}/hang-attempt.out" 2>&1 &
+pid_hang_attempt=$!
 
 # The total budget, not just the attempt count, has to end the sequence, and
 # an exhausted budget must still respect the fail-closed/fail-open split.
-started=$(date +%s)
-NPM_AUDIT_ATTEMPTS=50 NPM_AUDIT_ATTEMPT_TIMEOUT=1 NPM_AUDIT_MAX_SECONDS=3 \
-  run_case "the wall-clock budget ends the retry sequence" 1 \
-  "${hanging_npm}" true "retry budget exhausted"
-elapsed=$(( $(date +%s) - started ))
-if [ "${elapsed}" -gt 25 ]; then
-  echo "FAIL: 50 attempts under a 3s budget took ${elapsed}s; the budget did not bound them"
-  failures=$((failures + 1))
-else
-  echo "ok: wall-clock budget bounded 50 attempts in ${elapsed}s"
-fi
+(
+  failures=0
+  started=$(date +%s)
+  NPM_AUDIT_ATTEMPTS=50 NPM_AUDIT_ATTEMPT_TIMEOUT=1 NPM_AUDIT_MAX_SECONDS=3 \
+    run_case "the wall-clock budget ends the retry sequence" 1 \
+    "${hanging_npm}" true "retry budget exhausted"
+  elapsed=$(( $(date +%s) - started ))
+  if [ "${elapsed}" -gt 25 ]; then
+    echo "FAIL: 50 attempts under a 3s budget took ${elapsed}s; the budget did not bound them"
+    failures=$((failures + 1))
+  else
+    echo "ok: wall-clock budget bounded 50 attempts in ${elapsed}s"
+  fi
+  exit "${failures}"
+) > "${WORK_DIR}/hang-budget.out" 2>&1 &
+pid_hang_budget=$!
 
 # An exhausted budget is still tolerated when the dependency graph is unchanged.
-NPM_AUDIT_ATTEMPTS=50 NPM_AUDIT_ATTEMPT_TIMEOUT=1 NPM_AUDIT_MAX_SECONDS=3 \
-  run_case "an exhausted budget warns when dependencies unchanged" 0 \
-  "${hanging_npm}" false "::warning::" "retry budget"
+(
+  failures=0
+  NPM_AUDIT_ATTEMPTS=50 NPM_AUDIT_ATTEMPT_TIMEOUT=1 NPM_AUDIT_MAX_SECONDS=3 \
+    run_case "an exhausted budget warns when dependencies unchanged" 0 \
+    "${hanging_npm}" false "::warning::" "retry budget"
+  exit "${failures}"
+) > "${WORK_DIR}/hang-optional.out" 2>&1 &
+pid_hang_optional=$!
+
+for pair in "hang-attempt:${pid_hang_attempt}" "hang-budget:${pid_hang_budget}" "hang-optional:${pid_hang_optional}"; do
+  name="${pair%%:*}"
+  pid="${pair##*:}"
+  set +e
+  wait "${pid}"
+  rc=$?
+  set -e
+  cat "${WORK_DIR}/${name}.out"
+  failures=$((failures + rc))
+done
 
 # A real advisory must still fail even under a tight budget: the bound may
 # only ever change what happens to an unreachable endpoint.

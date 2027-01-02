@@ -567,8 +567,8 @@ def main(argv: list[str]) -> int:
     threads += [threading.Thread(target=run_agent, args=(base, a, deadline, stats), daemon=True) for a in agents]
     for thread in threads:
         thread.start()
-    while not STOP.is_set() and time.time() < deadline:
-        STOP.wait(1)
+    while not STOP.is_set() and (remaining := deadline - time.time()) > 0:
+        STOP.wait(min(1.0, remaining))
     sampling_stopped_at = time.time()
     STOP.set()
     with DASHBOARD_LOCK:
