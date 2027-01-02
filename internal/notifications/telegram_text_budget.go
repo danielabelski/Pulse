@@ -126,15 +126,14 @@ func ellipsizeTelegramText(s string, budget int) string {
 	return s
 }
 
-// Render an oversized singleton without changing its occurrence, route, URL
+// Render an oversized message without changing its occurrence, route, URL
 // template inputs, or stored evidence. Never cut rendered HTML or JSON.
 func (n *NotificationManager) renderBuiltInTelegram(template string, data WebhookPayloadData, mode webhookRenderMode) ([]byte, error) {
 	render := func(values WebhookPayloadData) ([]byte, error) {
 		return n.generatePayloadFromTemplateWithService(template, values, "telegram")
 	}
 	resolved := mode == webhookRenderModeResolved
-	if data.AlertCount > 1 ||
-		telegramDetailsBound(data.Level, data.Type, data.ResourceName, data.Node, resolved)+telegramTextUnits(data.Message) <= telegramTextLimit {
+	if telegramDetailsBound(data.Level, data.Type, data.ResourceName, data.Node, resolved)+telegramTextUnits(data.Message) <= telegramTextLimit {
 		return render(data)
 	}
 

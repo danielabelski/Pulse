@@ -451,7 +451,7 @@ func buildMultipartEmailMessageWithAttachments(addresses resolvedEmailAddresses,
 		if filename == "" {
 			filename = "attachment"
 		}
-		contentType := strings.TrimSpace(attachment.ContentType)
+		contentType := sanitizeEmailHeaderValue(attachment.ContentType)
 		if contentType == "" {
 			contentType = "application/octet-stream"
 		}
@@ -661,7 +661,11 @@ type RateLimiter struct {
 // NewEnhancedEmailManager creates an enhanced email manager
 func NewEnhancedEmailManager(config EmailProviderConfig) *EnhancedEmailManager {
 	config.EmailConfig = copyEmailConfig(config.EmailConfig)
-	config.SMTPHost = strings.TrimSpace(config.SMTPHost)
+	if host, err := normalizeSMTPHost(config.SMTPHost); err == nil {
+		config.SMTPHost = host
+	} else {
+		config.SMTPHost = strings.TrimSpace(config.SMTPHost)
+	}
 	if config.Provider == "" {
 		config.Provider = config.EmailConfig.Provider
 	}
@@ -902,10 +906,40 @@ func (e *EnhancedEmailManager) usesImplicitTLS() bool {
 // machine, so an unset server would reach whatever listens on the Pulse
 // server's own loopback, which the tenant outbound policy keeps from
 // organization administrators.
-func (e *EnhancedEmailManager) smtpServerAddress() (string, error) {
-	host := strings.TrimSpace(e.config.SMTPHost)
+func normalizeSMTPHost(raw string) (string, error) {
+	host := strings.TrimSpace(raw)
 	if host == "" {
 		return "", FailfWithClass(NotificationFailureConfiguration, "configure an SMTP server in email notification settings")
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := host[1 : len(host)-1]
+		ipPart, _, _ := strings.Cut(inner, "%")
+		if net.ParseIP(ipPart) == nil || !strings.Contains(ipPart, ":") {
+			return "", FailfWithClass(NotificationFailureConfiguration, "configure a valid SMTP server hostname in email notification settings")
+		}
+		host = inner
+	}
+	if strings.ContainsAny(host, " \t\r\n/\\?#@[]") {
+		return "", FailfWithClass(NotificationFailureConfiguration, "configure a valid SMTP server hostname in email notification settings")
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] < 0x20 || host[i] == 0x7f {
+			return "", FailfWithClass(NotificationFailureConfiguration, "configure a valid SMTP server hostname in email notification settings")
+		}
+	}
+	if strings.Contains(host, ":") {
+		ipPart, _, _ := strings.Cut(host, "%")
+		if net.ParseIP(ipPart) == nil || !strings.Contains(ipPart, ":") {
+			return "", FailfWithClass(NotificationFailureConfiguration, "configure a valid SMTP server hostname without a port in email notification settings")
+		}
+	}
+	return host, nil
+}
+
+func (e *EnhancedEmailManager) smtpServerAddress() (string, error) {
+	host, err := normalizeSMTPHost(e.config.SMTPHost)
+	if err != nil {
+		return "", err
 	}
 	if e.config.SMTPPort < 1 || e.config.SMTPPort > 65535 {
 		return "", FailfWithClass(NotificationFailureConfiguration, "configure an SMTP server and valid port in email notification settings")
@@ -918,18 +952,8 @@ func (e *EnhancedEmailManager) sendViaProviderWithAddresses(msg []byte, addresse
 	if err != nil {
 		return err
 	}
-
-	// Provider-specific usernames are resolved in negotiateAuth without
-	// mutating the shared config struct.
-
-	// Send with TLS configuration — auth is negotiated after connection
-	if e.usesImplicitTLS() {
-		return e.sendTLS(addr, msg, addresses)
-	} else if e.config.StartTLS {
-		return e.sendStartTLS(addr, msg, addresses)
-	} else {
-		return e.sendPlain(addr, msg, addresses)
-	}
+	implicitTLS := e.usesImplicitTLS()
+	return e.sendWithTransport(addr, implicitTLS, !implicitTLS && e.config.StartTLS, msg, addresses)
 }
 
 // EmailRecipientsRefusedError means the server accepted the message for at

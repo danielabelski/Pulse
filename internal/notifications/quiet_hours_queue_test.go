@@ -855,3 +855,68 @@ func TestQueuedQuietHoursRejectsAmbiguousLinks(t *testing.T) {
 		t.Fatal("rejected linkage still changed batch or attempted delivery")
 	}
 }
+
+func TestHeldFiringAndResolvedGroupDeadlineRoundingAndNilAlertGuard(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	q := newQuietReplayQueue(t, t.TempDir(), &now)
+	cfg := []byte(`{"id":"hook-1","enabled":true,"service":"generic","url":"https://hooks.example.test/alerts"}`)
+
+	// enqueueHeldFiring must skip nil alerts and round refreshed sub-second deadlines upward.
+	start := now.Add(-time.Minute)
+	initialDue := now.Add(5 * time.Minute)
+	alert := quietReplayAlert("held-round", alerts.AlertLevelWarning, start)
+	alert.LastSeen = now
+	if err := q.enqueueHeldFiring(&QueuedNotification{
+		Type: "webhook", Alerts: []*alerts.Alert{nil, alert}, Config: cfg, NextRetryAt: &initialDue,
+	}); err != nil {
+		t.Fatalf("enqueueHeldFiring initial: %v", err)
+	}
+	rows := quietReplayRows(t, q)
+	if len(rows) != 1 || len(rows[0].Alerts) != 1 || rows[0].Alerts[0] == nil || rows[0].Alerts[0].ID != "held-round" {
+		t.Fatalf("nil alert leaked into held firing row: %+v", rows)
+	}
+
+	shorterDue := now.Add(2 * time.Minute)
+	refreshed := quietReplayAlert("held-round", alerts.AlertLevelCritical, start)
+	refreshed.LastSeen = now.Add(time.Second)
+	if err := q.enqueueHeldFiring(&QueuedNotification{
+		Type: "webhook", Alerts: []*alerts.Alert{nil, refreshed}, Config: cfg, NextRetryAt: &shorterDue,
+	}); err != nil {
+		t.Fatalf("enqueueHeldFiring refresh: %v", err)
+	}
+	afterRefresh := loadQuietReplay(t, q, rows[0].ID)
+	if afterRefresh.NextRetryAt == nil || !afterRefresh.NextRetryAt.Equal(shorterDue) {
+		t.Fatalf("refreshed NextRetryAt = %v, want %v", afterRefresh.NextRetryAt, shorterDue)
+	}
+
+	// postponeUntriedFirings must round sub-second targets upward.
+	postponeAt := now.Add(10*time.Minute + 400*time.Millisecond)
+	if err := q.postponeUntriedFirings(postponeAt); err != nil {
+		t.Fatalf("postponeUntriedFirings: %v", err)
+	}
+	afterPostpone := loadQuietReplay(t, q, rows[0].ID)
+	wantPostponed := queueDeadline(postponeAt)
+	if afterPostpone.NextRetryAt == nil || !afterPostpone.NextRetryAt.Equal(wantPostponed) {
+		t.Fatalf("postponed NextRetryAt = %v, want %v (ceiling)", afterPostpone.NextRetryAt, wantPostponed)
+	}
+
+	// enqueueResolvedGroup uses q.currentTime() and queueDeadline (no extra +1s on exact seconds).
+	exactNow := time.Date(2027, 1, 2, 11, 0, 0, 0, time.UTC)
+	now = exactNow
+	resolvedAlert := quietReplayAlert("resolved-exact", alerts.AlertLevelWarning, start)
+	if err := q.enqueueResolvedGroup(&QueuedNotification{
+		Type: "webhook_resolved", Alerts: []*alerts.Alert{resolvedAlert}, Config: cfg,
+	}, 30*time.Second); err != nil {
+		t.Fatalf("enqueueResolvedGroup exact: %v", err)
+	}
+	var exactRow *QueuedNotification
+	for _, r := range quietReplayRows(t, q) {
+		if r.Type == "webhook_resolved" {
+			exactRow = r
+		}
+	}
+	if exactRow == nil || exactRow.NextRetryAt == nil || !exactRow.NextRetryAt.Equal(exactNow.Add(30*time.Second)) {
+		t.Fatalf("exact-second resolved group deadline = %v, want %v", exactRow, exactNow.Add(30*time.Second))
+	}
+}

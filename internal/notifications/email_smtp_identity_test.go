@@ -660,3 +660,85 @@ func TestSMTPTrimsHostWhitespaceAndRejectsInvalidPortAsConfiguration(t *testing.
 		})
 	}
 }
+
+func TestSMTPHostValidationBracketedIPv6AndAttachmentContentType(t *testing.T) {
+	t.Parallel()
+
+	for _, badHost := range []string{
+		"smtp://smtp.gmail.com",
+		"smtp.gmail.com:587",
+		"127.0.0.1:25",
+		"smtp.gmail.com/relay",
+		"smtp gmail.com",
+		"[smtp.gmail.com]",
+		"[]",
+		"smtp.gmail.com\r\nX-Bad",
+	} {
+		t.Run("rejects malformed host "+badHost, func(t *testing.T) {
+			t.Parallel()
+			cfg := EmailProviderConfig{
+				EmailConfig: EmailConfig{
+					Enabled:  true,
+					SMTPHost: badHost,
+					SMTPPort: 587,
+					From:     "pulse@example.test",
+					To:       []string{"ops@example.test"},
+				},
+				MaxRetries: 3,
+				RetryDelay: 10,
+			}
+			manager := NewEnhancedEmailManager(cfg)
+			for _, err := range []error{
+				manager.ValidateConfiguration(),
+				manager.TestConnection(),
+				manager.SendEmailWithRetry("Bad host", "<p>ok</p>", "ok"),
+			} {
+				require.Error(t, err)
+				require.Equal(t, NotificationFailureConfiguration, ClassifyNotificationFailureError(err))
+			}
+		})
+	}
+
+	t.Run("unwraps bracketed IPv6 literal and accepts bare IPv6", func(t *testing.T) {
+		t.Parallel()
+		for _, host := range []string{"[::1]", " [::1] ", "::1"} {
+			manager := NewEnhancedEmailManager(EmailProviderConfig{
+				EmailConfig: EmailConfig{
+					Enabled:  true,
+					SMTPHost: host,
+					SMTPPort: 587,
+					From:     "pulse@example.test",
+					To:       []string{"ops@example.test"},
+				},
+			})
+			require.Equal(t, "::1", manager.config.SMTPHost)
+			addr, err := manager.smtpServerAddress()
+			require.NoError(t, err)
+			require.Equal(t, "[::1]:587", addr)
+			require.NoError(t, manager.ValidateConfiguration())
+		}
+	})
+
+	t.Run("sanitizes CR/LF in attachment Content-Type", func(t *testing.T) {
+		t.Parallel()
+		from, err := mail.ParseAddress("pulse@example.test")
+		require.NoError(t, err)
+		to, err := mail.ParseAddress("ops@example.test")
+		require.NoError(t, err)
+		raw, err := buildMultipartEmailMessageWithAttachments(
+			resolvedEmailAddresses{from: from, to: []*mail.Address{to}},
+			"Report",
+			"<p>body</p>",
+			"body",
+			[]EmailAttachment{{
+				Filename:    "report.csv",
+				ContentType: "text/csv\r\nX-Injected: bad",
+				Data:        []byte("a,b\n1,2\n"),
+			}},
+			emailMessageIdentity{},
+			time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC),
+		)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), "\r\nX-Injected:")
+	})
+}

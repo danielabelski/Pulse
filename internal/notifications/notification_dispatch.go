@@ -42,7 +42,7 @@ func (n *NotificationManager) SendEscalatedAlertToDestinations(alert *alerts.Ale
 		immediate:      true,
 		reason:         reasonEscalation,
 		target:         normalizeNotificationDeliveryTarget(notifyTarget),
-		destinationIDs: normalizeEscalationDestinationIDs(destinationIDs),
+		destinationIDs: alerts.NormalizeEscalationDestinationIDs(destinationIDs),
 	})
 }
 
@@ -949,36 +949,11 @@ func (n *NotificationManager) sendGroupedAlerts() {
 }
 
 func buildNotificationDeliveryJobs(emailConfig EmailConfig, webhooks []WebhookConfig, appriseConfig AppriseConfig, alertsToSend []*alerts.Alert, event notificationEvent, resolvedAt time.Time) []notificationDeliveryJob {
-	return buildNotificationDeliveryJobsForTarget(
-		emailConfig,
-		webhooks,
-		appriseConfig,
-		alertsToSend,
-		event,
-		resolvedAt,
-		notificationDeliveryTargetAll,
-	)
+	return buildNotificationDeliveryJobsForSelection(emailConfig, webhooks, appriseConfig, alertsToSend, event, resolvedAt, notificationDeliveryTargetAll, nil)
 }
 
-func buildNotificationDeliveryJobsForTarget(
-	emailConfig EmailConfig,
-	webhooks []WebhookConfig,
-	appriseConfig AppriseConfig,
-	alertsToSend []*alerts.Alert,
-	event notificationEvent,
-	resolvedAt time.Time,
-	target notificationDeliveryTarget,
-) []notificationDeliveryJob {
-	return buildNotificationDeliveryJobsForSelection(
-		emailConfig,
-		webhooks,
-		appriseConfig,
-		alertsToSend,
-		event,
-		resolvedAt,
-		target,
-		nil,
-	)
+func buildNotificationDeliveryJobsForTarget(emailConfig EmailConfig, webhooks []WebhookConfig, appriseConfig AppriseConfig, alertsToSend []*alerts.Alert, event notificationEvent, resolvedAt time.Time, target notificationDeliveryTarget) []notificationDeliveryJob {
+	return buildNotificationDeliveryJobsForSelection(emailConfig, webhooks, appriseConfig, alertsToSend, event, resolvedAt, target, nil)
 }
 
 func buildNotificationDeliveryJobsForSelection(
@@ -1002,7 +977,7 @@ func buildNotificationDeliveryJobsForSelectionBatch(emailConfig EmailConfig, web
 	if target == "" {
 		target = notificationDeliveryTargetAll
 	}
-	destinationIDs = normalizeEscalationDestinationIDs(destinationIDs)
+	destinationIDs = alerts.NormalizeEscalationDestinationIDs(destinationIDs)
 	exactSelection := len(destinationIDs) > 0
 	selected := make(map[string]struct{}, len(destinationIDs))
 	for _, id := range destinationIDs {
@@ -1068,10 +1043,6 @@ func buildNotificationDeliveryJobsForSelectionBatch(emailConfig EmailConfig, web
 		}
 	}
 	return jobs
-}
-
-func normalizeEscalationDestinationIDs(destinationIDs []string) []string {
-	return alerts.NormalizeEscalationDestinationIDs(destinationIDs)
 }
 
 func queueTypeForNotificationDeliveryJob(job notificationDeliveryJob) string {
@@ -1333,20 +1304,21 @@ func (n *NotificationManager) dispatchNotificationJobAsync(job notificationDeliv
 				return
 			}
 			batch := batches[i]
-			job.Alerts = batch
-			err := n.deliverNotificationJob(job)
+			attemptJob := job
+			attemptJob.Alerts = batch
+			err := n.deliverNotificationJob(attemptJob)
 			if accepted, partial := partialEmailReceipt(err); partial {
-				job.emailRecipients = accepted
+				attemptJob.emailRecipients = accepted
 			} else if err != nil {
-				if isolationSplits < maxGroupIsolationSplits && isGroupedPayloadRejection(job.Type, err) {
+				if isolationSplits < maxGroupIsolationSplits && isGroupedPayloadRejection(attemptJob.Type, err) {
 					compacted := compactAlerts(batch)
 					if len(compacted) > 1 && !hasRehearsalAlert(compacted) {
 						if parts, ok := splitAlertBatch(compacted); ok {
 							isolationSplits++
 							log.Warn().
 								Err(err).
-								Str("type", job.Type).
-								Str("event", string(job.Event)).
+								Str("type", attemptJob.Type).
+								Str("event", string(attemptJob.Event)).
 								Int("alertCount", len(compacted)).
 								Int("split", isolationSplits).
 								Msg("direct grouped payload rejected, splitting batch to isolate the refused alert")
@@ -1355,11 +1327,11 @@ func (n *NotificationManager) dispatchNotificationJobAsync(job notificationDeliv
 						}
 					}
 				}
-				n.logNotificationJobError(job, err, failureMessage)
+				n.logNotificationJobError(attemptJob, err, failureMessage)
 				continue
 			}
-			if err := n.recordSuccessfulDelivery(job, time.Now()); err != nil {
-				n.logNotificationJobError(job, err, "failed to retain successful notification delivery")
+			if err := n.recordSuccessfulDelivery(attemptJob, time.Now()); err != nil {
+				n.logNotificationJobError(attemptJob, err, "failed to retain successful notification delivery")
 			}
 		}
 	})
