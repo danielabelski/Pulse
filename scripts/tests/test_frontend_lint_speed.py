@@ -102,6 +102,58 @@ class FrontendLintSpeedTests(unittest.TestCase):
             self.assertIn("Lint check failed: lint:external-domains (exit 2)", bad.stderr)
             self.assertIn("ran:lint:test-source-reads", bad.stdout)
 
+    def test_run_lint_flushes_large_piped_output_before_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            bin_dir = root / "bin"
+            scripts_dir.mkdir()
+            bin_dir.mkdir()
+
+            npm_stub = bin_dir / "npm"
+            npm_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            npm_stub.chmod(npm_stub.stat().st_mode | stat.S_IXUSR)
+
+            pkg_scripts = {"lint:eslint": 'eslint "src/**/*.{ts,tsx}"'}
+            for check in EXPECTED_LINT_CHECKS[1:]:
+                slug = check.replace("lint:", "")
+                script_rel = f"scripts/{slug}.mjs"
+                if check == "lint:theme":
+                    body = (
+                        "process.stdout.write('A'.repeat(100000) + '\\n');\n"
+                        "process.stderr.write('B'.repeat(100000) + '\\n');\n"
+                    )
+                elif check == "lint:test-source-reads":
+                    body = (
+                        "console.log('tail-stdout-marker');\n"
+                        "console.error('tail-stderr-marker');\n"
+                        "process.exitCode = 2;\n"
+                    )
+                else:
+                    body = "console.log('ok');\n"
+                (root / script_rel).write_text(body, encoding="utf-8")
+                pkg_scripts[check] = f"node {script_rel}"
+
+            (root / "package.json").write_text(
+                json.dumps({"name": "fixture", "scripts": pkg_scripts}),
+                encoding="utf-8",
+            )
+
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            res = subprocess.run(
+                ["node", str(RUN_LINT)],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("tail-stdout-marker", res.stdout)
+            self.assertIn("tail-stderr-marker", res.stderr)
+            self.assertIn("Lint check failed: lint:test-source-reads (exit 2)", res.stderr)
+
     def test_external_domain_audit_catches_fabricated_pulse_domains_and_allows_owned(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
