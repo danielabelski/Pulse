@@ -550,18 +550,13 @@ func (e *EnhancedEmailManager) negotiateAuth(client *smtp.Client) (smtp.Auth, er
 	}
 	scanMechanisms(mechanismsRaw)
 
-	for _, legacy := range []struct {
-		ext  string
-		flag *bool
-	}{
-		{"AUTH=PLAIN", &supportsPlain},
-		{"AUTH=LOGIN", &supportsLogin},
-	} {
-		if ok, extra := client.Extension(legacy.ext); ok {
-			hasAuth = true
-			*legacy.flag = true
-			scanMechanisms(extra)
-		}
+	if ok, extra := client.Extension("AUTH=PLAIN"); ok {
+		hasAuth, supportsPlain = true, true
+		scanMechanisms(extra)
+	}
+	if ok, extra := client.Extension("AUTH=LOGIN"); ok {
+		hasAuth, supportsLogin = true, true
+		scanMechanisms(extra)
 	}
 
 	if supportsPlain {
@@ -909,7 +904,10 @@ func (e *EnhancedEmailManager) usesImplicitTLS() bool {
 // organization administrators.
 func (e *EnhancedEmailManager) smtpServerAddress() (string, error) {
 	host := strings.TrimSpace(e.config.SMTPHost)
-	if host == "" || e.config.SMTPPort < 1 || e.config.SMTPPort > 65535 {
+	if host == "" {
+		return "", FailfWithClass(NotificationFailureConfiguration, "configure an SMTP server in email notification settings")
+	}
+	if e.config.SMTPPort < 1 || e.config.SMTPPort > 65535 {
 		return "", FailfWithClass(NotificationFailureConfiguration, "configure an SMTP server and valid port in email notification settings")
 	}
 	return net.JoinHostPort(host, strconv.Itoa(e.config.SMTPPort)), nil

@@ -77,10 +77,11 @@ func parseNotificationRetryAfter(headers http.Header, statusCode int, now time.T
 		}
 	}
 	if statusCode == http.StatusTooManyRequests {
-		for _, name := range []string{"X-RateLimit-Reset-After", "RateLimit-Reset"} {
-			if delay, ok := parseNotificationRetryAfterSeconds(headers.Get(name)); ok {
-				return delay, true
-			}
+		if delay, ok := parseNotificationRetryAfterSeconds(headers.Get("X-RateLimit-Reset-After")); ok {
+			return delay, true
+		}
+		if delay, ok := parseNotificationRetryAfterSeconds(headers.Get("RateLimit-Reset")); ok {
+			return delay, true
 		}
 		if delay, ok := parseNotificationRetryAfterEpoch(headers.Get("X-RateLimit-Reset"), now); ok {
 			return delay, true
