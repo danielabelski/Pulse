@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -642,5 +644,143 @@ func TestClassifyNotificationFailure_StdlibHTTPAndTransportErrors(t *testing.T) 
 				t.Errorf("ClassifyNotificationFailure(%q) = %q, want %q", tc.msg, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClassifyNotificationFailureError_StructuredTLSAddrAndSocketErrors(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		err       error
+		want      NotificationFailureClass
+		wantIssue string
+	}{
+		{
+			name: "standalone tls alert",
+			err:  fmt.Errorf("remote error: %w", tls.AlertError(40)),
+			want: NotificationFailureTLS,
+		},
+		{
+			name: "joined tls alert inside net.OpError",
+			err:  &net.OpError{Op: "read", Net: "tcp", Err: errors.Join(errors.New("handshake failed"), tls.AlertError(42))},
+			want: NotificationFailureTLS,
+		},
+		{
+			name: "ech rejection",
+			err:  fmt.Errorf("dial: %w", &tls.ECHRejectionError{}),
+			want: NotificationFailureTLS,
+		},
+		{
+			name: "system roots unavailable",
+			err:  fmt.Errorf("verify: %w", x509.SystemRootsError{}),
+			want: NotificationFailureTLS,
+		},
+		{
+			name: "insecure signature algorithm",
+			err:  fmt.Errorf("verify: %w", x509.InsecureAlgorithmError(x509.MD2WithRSA)),
+			want: NotificationFailureTLS,
+		},
+		{
+			name: "constraint violation",
+			err:  fmt.Errorf("verify: %w", x509.ConstraintViolationError{}),
+			want: NotificationFailureTLS,
+		},
+		{
+			name: "unhandled critical extension",
+			err:  fmt.Errorf("verify: %w", x509.UnhandledCriticalExtension{}),
+			want: NotificationFailureTLS,
+		},
+		{
+			name: "invalid port addr error inside net.OpError",
+			err:  &net.OpError{Op: "dial", Net: "tcp", Err: &net.AddrError{Err: "invalid port", Addr: "99999"}},
+			want: NotificationFailureConfiguration,
+		},
+		{
+			name: "too many colons addr error inside net.OpError",
+			err:  &net.OpError{Op: "dial", Net: "tcp", Err: &net.AddrError{Err: "too many colons in address", Addr: "bad::host:587"}},
+			want: NotificationFailureConfiguration,
+		},
+		{
+			name:      "connection aborted",
+			err:       fmt.Errorf("read: %w", syscall.ECONNABORTED),
+			want:      NotificationFailureConnectivity,
+			wantIssue: "interrupted",
+		},
+		{
+			name:      "network reset",
+			err:       fmt.Errorf("read: %w", syscall.ENETRESET),
+			want:      NotificationFailureConnectivity,
+			wantIssue: "interrupted",
+		},
+		{
+			name: "network down",
+			err:  fmt.Errorf("dial: %w", syscall.ENETDOWN),
+			want: NotificationFailureConnectivity,
+		},
+		{
+			name: "host down",
+			err:  fmt.Errorf("dial: %w", syscall.EHOSTDOWN),
+			want: NotificationFailureConnectivity,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyNotificationFailureError(tc.err)
+			if got != tc.want {
+				t.Fatalf("ClassifyNotificationFailureError() = %q, want %q", got, tc.want)
+			}
+			if issue := got.ConnectionIssue(tc.err); issue != tc.wantIssue {
+				t.Fatalf("ConnectionIssue() = %q, want %q", issue, tc.wantIssue)
+			}
+		})
+	}
+}
+
+func TestValidateWebhookURL_RejectsInvalidPortsAndZonedIPv6Literals(t *testing.T) {
+	t.Parallel()
+	dnsCalled := false
+	n := &NotificationManager{
+		resolveWebhookIPs: func(context.Context, string) ([]net.IP, error) {
+			dnsCalled = true
+			return nil, errors.New("unexpected DNS lookup")
+		},
+	}
+	if err := n.UpdateAllowedPrivateCIDRs("10.0.0.0/8,169.254.0.0/16,fe80::/10"); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://hooks.example.test:0/notify", "webhook URL port must be between 1 and 65535"},
+		{"https://hooks.example.test:65536/notify", "webhook URL port must be between 1 and 65535"},
+		{"https://hooks.example.test:99999/notify", "webhook URL port must be between 1 and 65535"},
+		{"http://[::%25eth0]/notify", "unspecified addresses"},
+		{"http://[::ffff:169.254.169.254%25eth0]/latest/meta-data", "cloud metadata"},
+		{"http://[fd00:ec2::254%25eth0]/latest/meta-data", "cloud metadata"},
+		{"http://[::1%25lo]:8080/notify", "localhost"},
+		{"http://[fe80::1%25eth0]:8080/notify", "link-local"},
+	}
+	for _, tc := range cases {
+		err := n.ValidateWebhookURL(tc.raw)
+		if err == nil {
+			t.Fatalf("ValidateWebhookURL(%q) = nil, want error containing %q", tc.raw, tc.want)
+		}
+		if ClassifyNotificationFailureError(err) != NotificationFailureConfiguration {
+			t.Errorf("ValidateWebhookURL(%q) class = %q, want configuration (err=%v)", tc.raw, ClassifyNotificationFailureError(err), err)
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("ValidateWebhookURL(%q) = %q, want substring %q", tc.raw, err.Error(), tc.want)
+		}
+	}
+	if dnsCalled {
+		t.Fatal("invalid port or zoned IPv6 literal should be rejected before DNS lookup")
+	}
+	if !isCloudMetadataWebhookHost("::ffff:169.254.169.254%eth0") {
+		t.Fatal("isCloudMetadataWebhookHost must reject zoned IPv6 metadata literals")
+	}
+	portErr := safeAppriseError("validate Apprise server URL", n.ValidateWebhookURL("https://apprise.example.test:99999/notify"))
+	if !strings.Contains(portErr.Error(), "webhook URL port must be between 1 and 65535") {
+		t.Fatalf("safeAppriseError dropped invalid port reason: %v", portErr)
 	}
 }

@@ -29,7 +29,9 @@ func acceptedMailboxes(recipients, refused []string) emailRecipientSet {
 	positions := mailboxPositions(recipients)
 	mask := []byte(strings.Repeat("1", len(recipients)))
 	for _, recipient := range refused {
-		mask[positions[strings.ToLower(recipient)]] = '0'
+		if pos, ok := positions[strings.ToLower(recipient)]; ok {
+			mask[pos] = '0'
+		}
 	}
 	return emailRecipientSet(mask)
 }
@@ -73,17 +75,21 @@ func (set emailRecipientSet) afterRefusals(offered, refused []string) emailRecip
 	if set == "" {
 		return emailRecipientSet(strings.ReplaceAll(string(remaining), "0", "r"))
 	}
-	// Both lists use sorted mailbox positions. Only addresses marked 1
-	// in this job took part in this attempt.
 	mask := []byte(set)
 	offeredIndex := 0
 	for i, slot := range mask {
 		if slot == '1' {
+			if offeredIndex >= len(remaining) {
+				return "invalid"
+			}
 			if remaining[offeredIndex] == '0' {
 				mask[i] = 'r'
 			}
 			offeredIndex++
 		}
+	}
+	if offeredIndex != len(remaining) {
+		return "invalid"
 	}
 	return emailRecipientSet(mask)
 }

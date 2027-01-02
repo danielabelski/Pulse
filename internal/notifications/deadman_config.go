@@ -50,6 +50,11 @@ func ValidateDeadManPingURL(value string) error {
 	if parsed.Hostname() == "" {
 		return fmt.Errorf("dead-man ping URL must include a host")
 	}
+	if port := parsed.Port(); port != "" {
+		if _, ok := parseNotificationPort(port); !ok {
+			return fmt.Errorf("dead-man ping URL port must be between 1 and 65535")
+		}
+	}
 	if parsed.User != nil {
 		return fmt.Errorf("dead-man ping URL must not contain user credentials")
 	}
@@ -57,7 +62,7 @@ func ValidateDeadManPingURL(value string) error {
 		return fmt.Errorf("dead-man ping URL must not contain a fragment")
 	}
 
-	hostname := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	hostname := stripIPv6Zone(strings.TrimSuffix(strings.ToLower(parsed.Hostname()), "."))
 	if hostname == "localhost" || strings.HasSuffix(hostname, ".localhost") {
 		return fmt.Errorf("dead-man monitoring must use a different host from Pulse")
 	}

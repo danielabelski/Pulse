@@ -22,19 +22,19 @@ const (
 )
 
 // ntfyGroupedMessage builds the {{.Message}} of a grouped ntfy firing alert
-// within budget bytes, leaving room for the built-in heading, details block
-// and Pulse link around it. When every line fits it returns the ordinary
-// multi-line format unchanged; otherwise it lists as many whole alert lines
-// as fit and states how many were left out.
+// within budget bytes, keeping whole lines and stating any omitted count.
 func ntfyGroupedMessage(primary string, total int, others []string, budget int) string {
+	primary = strings.ToValidUTF8(primary, "\uFFFD")
+	validOthers := make([]string, len(others))
+	for i, line := range others {
+		validOthers[i] = strings.ToValidUTF8(line, "\uFFFD")
+	}
 	head := fmt.Sprintf("%s\n\n%s:\n", primary, moreAlerts(total-1))
-	full := head + strings.Join(others, "\n")
+	full := head + strings.Join(validOthers, "\n")
 	if budget <= 0 || len(full) <= budget {
 		return full
 	}
 
-	// A primary message that alone exhausts the budget is cut so the count
-	// of alerts in the batch still reaches the phone.
 	if len(head)+ntfyOmissionByteSpare > budget {
 		suffix := fmt.Sprintf("\n\n%s:\n", moreAlerts(total-1))
 		primary, _ = truncateNtfyText(primary, budget-len(suffix)-ntfyOmissionByteSpare)
@@ -45,10 +45,10 @@ func ntfyGroupedMessage(primary string, total int, others []string, budget int) 
 	var b strings.Builder
 	b.WriteString(head)
 	shown := 0
-	for _, line := range others {
+	for _, line := range validOthers {
 		cost := len(line)
 		if shown > 0 {
-			cost++ // leading newline
+			cost++
 		}
 		if used+cost > budget {
 			break
@@ -63,18 +63,20 @@ func ntfyGroupedMessage(primary string, total int, others []string, budget int) 
 	if shown > 0 {
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "… and %d more not shown", len(others)-shown)
+	fmt.Fprintf(&b, "… and %d more not shown", len(validOthers)-shown)
 	return b.String()
 }
 
 // ntfyResolvedList builds the plain-text body of a grouped ntfy recovery
-// within budget bytes: the header line followed by one "- entry" line per
-// resolved alert. When every entry fits the ordinary list is returned
-// unchanged; otherwise whole entries are kept and the omitted count is stated.
+// within budget bytes, keeping whole entries and stating any omitted count.
 func ntfyResolvedList(header string, entries []string, budget int) string {
+	header = strings.ToValidUTF8(header, "\uFFFD")
+	validEntries := make([]string, len(entries))
 	var full strings.Builder
 	full.WriteString(header)
-	for _, entry := range entries {
+	for i, entry := range entries {
+		entry = strings.ToValidUTF8(entry, "\uFFFD")
+		validEntries[i] = entry
 		full.WriteString("- ")
 		full.WriteString(entry)
 		full.WriteByte('\n')
@@ -87,7 +89,7 @@ func ntfyResolvedList(header string, entries []string, budget int) string {
 	var b strings.Builder
 	b.WriteString(header)
 	shown := 0
-	for _, entry := range entries {
+	for _, entry := range validEntries {
 		cost := len(entry) + 3 // "- " + "\n"
 		if used+cost > budget {
 			break
@@ -98,7 +100,7 @@ func ntfyResolvedList(header string, entries []string, budget int) string {
 		used += cost
 		shown++
 	}
-	fmt.Fprintf(&b, "… and %d more not shown\n", len(entries)-shown)
+	fmt.Fprintf(&b, "… and %d more not shown\n", len(validEntries)-shown)
 	return b.String()
 }
 
