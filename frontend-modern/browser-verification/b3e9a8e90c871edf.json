@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "base_sha": "97f2ed4ae220767e1b3f7395967f231f3721a4f8",
+  "verified_at": "2027-01-02T18:37:34Z",
+  "result": "passed",
+  "changed_paths": [
+    "frontend-modern/src/utils/alertDestinationsPresentation.ts"
+  ],
+  "content_sha256": {
+    "frontend-modern/src/utils/alertDestinationsPresentation.ts": "51b68518451a04ef4acfa9e28f73642ff964b18c7879159eddc6801b19856448"
+  },
+  "routes": [
+    "/alerts/notifications#apprise-notifications"
+  ],
+  "viewports": [
+    {
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "states": [
+    "Matched production Vite builds (base 97f2ed4ae22 vs candidate) via pulse-worker-browser across desktop light/dark (1440x900) and phone light/dark (390x844) with 0 console errors, 0 page errors, and 0px horizontal overflow; all 16 before/after PNGs natively inspected.",
+    "Apprise HTTP mode with duplicate server URL scheme (https://https://apprise.internal:8000), web UI config key prefix (/cfg/homelab), reserved HTTP header (Content-Type), and bare email target (alerts@example.com).",
+    "Apprise HTTP mode with web UI /cfg/ops path pasted into Server URL (https://apprise.internal:8000/cfg/ops) and blank Config key."
+  ],
+  "interactions": [
+    "Navigated to /alerts/notifications#apprise-notifications and entered duplicate Server URL scheme, /cfg/homelab config key, reserved Content-Type API key header, and bare email delivery target; confirmed inline errors/notice, one-click Use URL and Use \"homelab\" buttons, and Send test disabled.",
+    "Entered https://apprise.internal:8000/cfg/ops in Server URL with blank Config key, verified the inline web-UI path notice and Move key to Config key button, clicked Move key to Config key, and confirmed repair to https://apprise.internal:8000 + Config key ops with 0 errors and Send test enabled.",
+    "Pasted curl -X POST https://apprise.internal:8000/notify/ops into Server URL, clicked Use URL, and verified extraction to https://apprise.internal:8000/notify/ops followed by Move key to Config key notice.",
+    "Entered port 0 (https://apprise.internal:0), cloud metadata IP (http://100.100.100.200), placeholder API key (<api-key>), and CLI space-separated targets (tgram://bot/123 discord://id/tok) and confirmed inline rejection with Send test disabled."
+  ]
+}

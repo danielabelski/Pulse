@@ -531,6 +531,69 @@ describe('AlertAppriseDestinationsSection', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('catches duplicate server URL schemes, Apprise web UI /cfg paths, reserved headers, and malformed targets inline', () => {
+    const updateApprise = vi.fn();
+    const setHasUnsavedChanges = vi.fn();
+    render(() => (
+      <AlertAppriseDestinationsSection
+        config={makeConfig({
+          enabled: true,
+          mode: 'http',
+          serverUrl: 'https://https://apprise.internal:8000',
+          configKey: '/cfg/homelab',
+          apiKeyHeader: 'Content-Type',
+          targetsText: 'alerts@example.com',
+        })}
+        updateApprise={updateApprise}
+        setHasUnsavedChanges={setHasUnsavedChanges}
+        onTest={vi.fn()}
+        testing={false}
+      />
+    ));
+
+    expect(screen.getByRole('textbox', { name: 'Server URL' })).toHaveAccessibleDescription(
+      /duplicate scheme/,
+    );
+    expect(
+      screen.getByRole('textbox', { name: 'Config key (optional)' }),
+    ).toHaveAccessibleDescription(/without \/cfg\//);
+    expect(screen.getByRole('textbox', { name: 'API key header' })).toHaveAccessibleDescription(
+      /not a reserved HTTP header/,
+    );
+    expect(screen.getByRole('textbox', { name: 'Delivery targets' })).toHaveAccessibleDescription(
+      /Prefix email targets with mailto:\/\//,
+    );
+    expect(screen.getByRole('button', { name: /send test/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use URL' }));
+    expect(updateApprise).toHaveBeenCalledWith({ serverUrl: 'https://apprise.internal:8000' });
+    fireEvent.click(screen.getByRole('button', { name: 'Use "homelab"' }));
+    expect(updateApprise).toHaveBeenCalledWith({ configKey: 'homelab' });
+    cleanup();
+
+    updateApprise.mockClear();
+    render(() => (
+      <AlertAppriseDestinationsSection
+        config={makeConfig({
+          enabled: true,
+          mode: 'http',
+          serverUrl: 'https://apprise.internal:8000/cfg/ops',
+          configKey: '',
+          apiKeyHeader: 'X-API-KEY',
+        })}
+        updateApprise={updateApprise}
+        setHasUnsavedChanges={setHasUnsavedChanges}
+        onTest={vi.fn()}
+        testing={false}
+      />
+    ));
+    fireEvent.click(screen.getByRole('button', { name: 'Move key to Config key' }));
+    expect(updateApprise).toHaveBeenCalledWith({
+      serverUrl: 'https://apprise.internal:8000',
+      configKey: 'ops',
+    });
+  });
+
   it('reveals collapsed disabled Apprise settings when revealRequest increments', () => {
     const [revealRequest, setRevealRequest] = createSignal(0);
     render(() => (

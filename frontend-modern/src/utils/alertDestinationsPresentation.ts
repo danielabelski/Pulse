@@ -89,15 +89,6 @@ export const ALERT_DESTINATIONS_PUSH_MINIMUM_SEVERITY_HELP =
   'Choose whether phones receive warning and critical pushes or critical pushes only. Push copy stays private. Open Pulse Mobile for current alert state.';
 export const ALERT_DESTINATIONS_PUSH_SETUP_LINK_LABEL = 'Open Pulse Mobile settings';
 export const ALERT_DESTINATIONS_APPRISE_TEST_FAILURE = 'Unable to send the test notification.';
-const ALERT_DESTINATIONS_DELIVERY_DEGRADED_TITLE = 'Notification delivery needs attention';
-const ALERT_DESTINATIONS_DELIVERY_UNAVAILABLE_TITLE = 'Notification delivery status is unavailable';
-const ALERT_DESTINATIONS_DELIVERY_REFRESH_LABEL = 'Refresh delivery status';
-const ALERT_DESTINATIONS_DELIVERY_RETRY_LABEL = 'Retry retained deliveries';
-const ALERT_DESTINATIONS_DELIVERY_RETRY_CONFIRM_LABEL = 'Confirm retry';
-const ALERT_DESTINATIONS_DELIVERY_DISMISS_LABEL = 'Dismiss retained failures';
-const ALERT_DESTINATIONS_DELIVERY_DISMISS_CONFIRM_LABEL = 'Confirm dismiss';
-const ALERT_DESTINATIONS_DELIVERY_CONFIRM_CANCEL_LABEL = 'Cancel';
-const ALERT_DESTINATIONS_DELIVERY_REVIEW_LABEL = 'Review delivery activity';
 
 export const getAlertDestinationsConfigLoadError = () => ALERT_DESTINATIONS_CONFIG_LOAD_ERROR;
 export const getAlertDestinationsWebhookLoadError = () => ALERT_DESTINATIONS_WEBHOOK_LOAD_ERROR;
@@ -110,12 +101,14 @@ export const getAlertDestinationSeverityHelp = (minimumSeverity: NotificationMin
     ? `This excludes critical alerts. ${ALERT_DESTINATION_RECOVERY_HELP}`
     : ALERT_DESTINATION_RECOVERY_HELP;
 
-export function getAlertDestinationSeverityLabel(minimumSeverity: NotificationMinimumSeverity) {
-  if (minimumSeverity === 'critical') return ALERT_DESTINATION_CRITICAL_ONLY_LABEL;
-  if (minimumSeverity === 'warning') return ALERT_DESTINATION_WARNING_AND_CRITICAL_LABEL;
-  if (minimumSeverity === 'warning-only') return ALERT_DESTINATION_WARNING_ONLY_LABEL;
-  return ALERT_DESTINATION_ALL_SEVERITIES_LABEL;
-}
+const ALERT_DESTINATION_SEVERITY_LABELS: Record<NotificationMinimumSeverity, string> = {
+  all: ALERT_DESTINATION_ALL_SEVERITIES_LABEL,
+  warning: ALERT_DESTINATION_WARNING_AND_CRITICAL_LABEL,
+  'warning-only': ALERT_DESTINATION_WARNING_ONLY_LABEL,
+  critical: ALERT_DESTINATION_CRITICAL_ONLY_LABEL,
+};
+export const getAlertDestinationSeverityLabel = (minimumSeverity: NotificationMinimumSeverity) =>
+  ALERT_DESTINATION_SEVERITY_LABELS[minimumSeverity] ?? ALERT_DESTINATION_ALL_SEVERITIES_LABEL;
 
 export const getAlertDestinationsAppriseTestLabel = (isTesting: boolean) =>
   isTesting ? ALERT_DESTINATIONS_APPRISE_TESTING_LABEL : ALERT_DESTINATIONS_APPRISE_TEST_LABEL;
@@ -133,11 +126,9 @@ export interface AlertAppriseServerUrlIssue {
   actionLabel?: string;
   suggestedUrl?: string;
 }
-
 export interface AlertAppriseServerUrlNotice extends AlertAppriseServerUrlIssue {
   suggestedConfigKey?: string;
 }
-
 export interface AlertAppriseFieldIssue {
   message: string;
   actionLabel?: string;
@@ -147,124 +138,164 @@ export interface AlertAppriseFieldIssue {
 const APPRISE_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
 const APPRISE_HOST_PORT_PREFIX_RE = /^(?:[a-zA-Z\d.-]+|\[[0-9a-fA-F:]+\]):\d+(?:[/?#]|$)/;
 const APPRISE_HTTP_SCHEME_RE = /^https?:\/\//i;
+const APPRISE_DUPLICATE_HTTP_SCHEME_RE = /^https?:\/\/(https?:\/\/.+)$/i;
+const APPRISE_WRAPPED_VALUE_RE = /^(?:(["'`])(.+)\1|<([^<>]+)>)$/;
+const APPRISE_EMBEDDED_HTTP_URL_RE = /https?:\/\/[^\s"'`<>]+/gi;
+const APPRISE_PLACEHOLDER_TOKEN_RE = /<[a-z0-9_.-]+>|\{[a-z0-9_.-]+\}/i;
+const APPRISE_URL_PLACEHOLDER_HOST_RE =
+  /^(?:your[-_](?:apprise|server|host)(?:[-_][a-z0-9-]+)*|replace[-_]?me)(?:\.|$)/i;
+const APPRISE_CONFIG_KEY_PLACEHOLDER_RE = /^(?:your[-_](?:config[-_]?)?key|replace[-_]?me)$/i;
 const APPRISE_NUMERIC_IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
-const APPRISE_IPV4_LINK_LOCAL_UNICAST_RE = /^169\.254\.\d{1,3}\.\d{1,3}$/;
-const APPRISE_IPV4_LINK_LOCAL_MULTICAST_RE = /^224\.0\.0\.\d{1,3}$/;
-const APPRISE_IPV6_LINK_LOCAL_UNICAST_RE = /^fe[89ab][0-9a-f]:/i;
-const APPRISE_IPV6_LINK_LOCAL_MULTICAST_RE = /^ff[0-9a-f]2:/i;
-const APPRISE_IPV6_MAPPED_UNSPECIFIED_RE = /^::ffff:(?:0\.0\.0\.0|0:0)$/i;
-const APPRISE_IPV6_MAPPED_LINK_LOCAL_RE =
-  /^::ffff:(?:169\.254\.\d{1,3}\.\d{1,3}|a9fe:[0-9a-f]{1,4}|224\.0\.0\.\d{1,3}|e000:[0-9a-f]{1,2})$/i;
+const APPRISE_UNSPECIFIED_HOST_RE = /^(?:0\.0\.0\.0|::|::ffff:(?:0\.0\.0\.0|0:0))$/i;
+const APPRISE_LINK_LOCAL_HOST_RE =
+  /^(?:169\.254(?:\.\d{1,3}){2}|224\.0\.0\.\d{1,3}|fe[89ab][0-9a-f]:|ff[0-9a-f]2:|::ffff:(?:169\.254(?:\.\d{1,3}){2}|a9fe:[0-9a-f]{1,4}|224\.0\.0\.\d{1,3}|e000:[0-9a-f]{1,2}))/i;
+const APPRISE_CLOUD_METADATA_HOST_RE =
+  /^(?:metadata\.google\.internal|metadata\.goog|100\.100\.100\.200|192\.0\.0\.192|168\.63\.129\.16|fd00:ec2:(?::|0:0:)[0-9a-f:]*|fd20:ce::254|::ffff:(?:100\.100\.100\.200|6464:64c8|192\.0\.0\.192|c000:c0|168\.63\.129\.16|a83f:8110))$/i;
 const APPRISE_API_KEY_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const APPRISE_CONFIG_KEY_NOTIFY_PREFIX_RE = /^\/?notify\/([^/?#\s]+)\/*$/i;
+const APPRISE_RESERVED_API_KEY_HEADERS = new Set([
+  'accept',
+  'content-length',
+  'content-type',
+  'host',
+  'transfer-encoding',
+]);
+const APPRISE_CONFIG_KEY_PATH_RE = /^\/?(notify|cfg|add|get)\/([^/?#\s]+)\/*$/i;
+const APPRISE_PLAIN_EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const APPRISE_TARGET_SCHEME_RE = /^(?:[a-zA-Z0-9._+-]+=)?[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
 
-function hasAppriseControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
+const hasAppriseControlChar = (value: string): boolean =>
+  [...value].some((ch) => ch.charCodeAt(0) <= 0x1f || ch.charCodeAt(0) === 0x7f);
 
 const hasAppriseControlOrWhitespace = (value: string) =>
   hasAppriseControlChar(value) || /\s/.test(value);
 
-function hasAppriseAuthorityUserinfo(urlString: string): boolean {
+const hasAppriseAuthorityUserinfo = (urlString: string): boolean => {
   const schemeIdx = urlString.indexOf('://');
   if (schemeIdx === -1) return false;
   const rest = urlString.slice(schemeIdx + 3);
   const endIdx = rest.search(/[/?#]/);
-  const authority = endIdx === -1 ? rest : rest.slice(0, endIdx);
-  return authority.includes('@');
-}
+  return (endIdx === -1 ? rest : rest.slice(0, endIdx)).includes('@');
+};
 
-function isNumericAppriseIPHost(hostname: string): boolean {
+const isNumericAppriseIPHost = (hostname: string): boolean => {
   const host = hostname.replace(/^\[|\]$/g, '');
   return APPRISE_NUMERIC_IPV4_RE.test(host) || host.includes(':');
-}
+};
+
+const decodeApprisePart = (value: string): string => {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+};
 
 function parseAppriseOrigin(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  let parsed: URL;
+  if (!trimmed || hasAppriseAuthorityUserinfo(trimmed)) return null;
   try {
-    parsed = new URL(trimmed);
+    const parsed = new URL(trimmed);
+    const scheme = parsed.protocol.toLowerCase();
+    if (
+      (scheme !== 'http:' && scheme !== 'https:') ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    )
+      return null;
+    return `${scheme}//${parsed.hostname.toLowerCase()}:${parsed.port || (scheme === 'https:' ? '443' : '80')}`;
   } catch {
     return null;
   }
-  if (parsed.username || parsed.password || hasAppriseAuthorityUserinfo(trimmed)) {
-    return null;
-  }
-  const scheme = parsed.protocol.toLowerCase();
-  if (scheme !== 'http:' && scheme !== 'https:') {
-    return null;
-  }
-  if (!parsed.hostname) {
-    return null;
-  }
-  const defaultPort = scheme === 'https:' ? '443' : '80';
-  const port = parsed.port || defaultPort;
-  return `${scheme}//${parsed.hostname.toLowerCase()}:${port}`;
 }
 
 function appriseServerUrlKeepsOrigin(savedUrl: string, requestedUrl: string): boolean {
   const saved = savedUrl.trim().replace(/\/+$/, '');
   const requested = requestedUrl.trim().replace(/\/+$/, '');
   if (!saved) return false;
-  if (saved === requested) return true;
-  const savedOrigin = parseAppriseOrigin(saved);
-  const requestedOrigin = parseAppriseOrigin(requested);
-  return savedOrigin !== null && requestedOrigin !== null && savedOrigin === requestedOrigin;
+  return (
+    saved === requested ||
+    (parseAppriseOrigin(saved) ?? '') === (parseAppriseOrigin(requested) ?? '_')
+  );
 }
 
-export function getAlertDestinationsAppriseServerUrlIssue(
+function resolveSuggestedAppriseUrl(candidate: string): string | undefined {
+  let current = candidate.trim();
+  for (let step = 0; step < 3; step += 1) {
+    const issue = validateAppriseServerUrl(current, false);
+    if (!issue) return current;
+    if (!issue.suggestedUrl || issue.suggestedUrl === current) return undefined;
+    current = issue.suggestedUrl;
+  }
+  return validateAppriseServerUrl(current, false) ? undefined : current;
+}
+
+function validateAppriseServerUrl(
   rawUrl: string,
-  options: { required?: boolean } = {},
+  allowNested: boolean,
+  required = false,
 ): AlertAppriseServerUrlIssue | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    return options.required
-      ? { message: 'Enter an Apprise server URL to send HTTP notifications.' }
-      : null;
+    return required ? { message: 'Enter an Apprise server URL to send HTTP notifications.' } : null;
   }
 
   if (hasAppriseControlOrWhitespace(trimmed)) {
+    if (allowNested && !APPRISE_HTTP_SCHEME_RE.test(trimmed)) {
+      const matches = trimmed.match(APPRISE_EMBEDDED_HTTP_URL_RE);
+      const suggestedUrl =
+        matches?.length === 1
+          ? resolveSuggestedAppriseUrl(matches[0].replace(/[),.;:]+$/, ''))
+          : undefined;
+      if (suggestedUrl) {
+        return {
+          message: 'Paste only the Apprise server URL, not the full command.',
+          actionLabel: 'Use URL',
+          suggestedUrl,
+        };
+      }
+    }
+    return { message: 'Apprise server URL cannot contain spaces or control characters.' };
+  }
+
+  const wrapped = APPRISE_WRAPPED_VALUE_RE.exec(trimmed);
+  const unwrapped = wrapped?.[2] ?? wrapped?.[3];
+  const dupScheme = APPRISE_DUPLICATE_HTTP_SCHEME_RE.exec(trimmed)?.[1];
+  const repaired = unwrapped && APPRISE_HTTP_SCHEME_RE.test(unwrapped) ? unwrapped : dupScheme;
+  if (repaired) {
+    const suggestedUrl = allowNested ? resolveSuggestedAppriseUrl(repaired) : undefined;
     return {
-      message: 'Apprise server URL cannot contain spaces or control characters.',
+      message: dupScheme
+        ? 'Apprise server URL starts with a duplicate scheme.'
+        : 'Remove surrounding quotes or brackets from the Apprise server URL.',
+      ...(suggestedUrl ? { actionLabel: 'Use URL', suggestedUrl } : {}),
     };
   }
 
   if (!APPRISE_HTTP_SCHEME_RE.test(trimmed)) {
-    const looksLikeHostWithoutScheme =
+    const looksLikeHost =
       (!APPRISE_SCHEME_RE.test(trimmed) || APPRISE_HOST_PORT_PREFIX_RE.test(trimmed)) &&
       !trimmed.startsWith('//');
-    if (looksLikeHostWithoutScheme) {
+    if (looksLikeHost && allowNested) {
       const candidateUrl = `https://${trimmed}`;
-      try {
+      if (!validateAppriseServerUrl(candidateUrl, false)) {
         const candidate = new URL(candidateUrl);
         const host = candidate.hostname;
-        if (
-          host &&
-          !candidate.username &&
-          !candidate.password &&
-          !hasAppriseAuthorityUserinfo(candidateUrl) &&
-          (host.includes('.') ||
-            host === 'localhost' ||
-            host.startsWith('[') ||
-            Boolean(candidate.port))
-        ) {
+        if (host.includes('.') || host === 'localhost' || host.startsWith('[') || candidate.port) {
           return {
             message: ALERT_DESTINATIONS_APPRISE_INVALID_SERVER_URL_ERROR,
             actionLabel: 'Add https://',
             suggestedUrl: candidateUrl,
           };
         }
-      } catch {
-        // Fall through to generic scheme error.
       }
     }
+    return { message: ALERT_DESTINATIONS_APPRISE_INVALID_SERVER_URL_ERROR };
+  }
+
+  if (APPRISE_PLACEHOLDER_TOKEN_RE.test(trimmed)) {
     return {
-      message: ALERT_DESTINATIONS_APPRISE_INVALID_SERVER_URL_ERROR,
+      message: 'Replace the placeholder in the Apprise server URL with your actual server address.',
     };
   }
 
@@ -272,24 +303,17 @@ export function getAlertDestinationsAppriseServerUrlIssue(
   try {
     parsed = new URL(trimmed);
   } catch {
-    return {
-      message: 'Enter a valid http:// or https:// Apprise server URL.',
-    };
+    return { message: 'Enter a valid http:// or https:// Apprise server URL.' };
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return {
-      message: ALERT_DESTINATIONS_APPRISE_INVALID_SERVER_URL_ERROR,
-    };
+    return { message: ALERT_DESTINATIONS_APPRISE_INVALID_SERVER_URL_ERROR };
   }
-
   const host = parsed.hostname.toLowerCase();
-  if (!host) {
-    return {
-      message: 'Apprise server URL must include a hostname.',
-    };
+  if (!host) return { message: 'Apprise server URL must include a hostname.' };
+  if (parsed.port === '0') {
+    return { message: 'Apprise server URL port must be between 1 and 65535.' };
   }
-
   if (parsed.username || parsed.password || hasAppriseAuthorityUserinfo(trimmed)) {
     return {
       message:
@@ -314,48 +338,44 @@ export function getAlertDestinationsAppriseServerUrlIssue(
     };
   }
 
-  const bareHost = host.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (
-    bareHost === '0.0.0.0' ||
-    bareHost === '::' ||
-    APPRISE_IPV6_MAPPED_UNSPECIFIED_RE.test(bareHost)
-  ) {
+  const bareHost = host.replace(/^\[|\]$|\.+$/g, '');
+  if (APPRISE_UNSPECIFIED_HOST_RE.test(bareHost)) {
     return {
       message:
         'Apprise server URLs pointing to unspecified addresses (0.0.0.0 or ::) are not allowed.',
     };
   }
-
-  if (
-    APPRISE_IPV4_LINK_LOCAL_UNICAST_RE.test(bareHost) ||
-    APPRISE_IPV4_LINK_LOCAL_MULTICAST_RE.test(bareHost) ||
-    APPRISE_IPV6_LINK_LOCAL_UNICAST_RE.test(bareHost) ||
-    APPRISE_IPV6_LINK_LOCAL_MULTICAST_RE.test(bareHost) ||
-    APPRISE_IPV6_MAPPED_LINK_LOCAL_RE.test(bareHost)
-  ) {
+  if (APPRISE_LINK_LOCAL_HOST_RE.test(bareHost)) {
     return {
       message:
         'Apprise server URLs pointing to link-local addresses (169.254.x.x or fe80::) are not allowed.',
     };
   }
-
-  if (bareHost === 'metadata.google.internal' || bareHost === 'metadata.goog') {
+  if (APPRISE_CLOUD_METADATA_HOST_RE.test(bareHost)) {
+    return { message: 'Apprise server URLs pointing to cloud metadata endpoints are not allowed.' };
+  }
+  if (
+    APPRISE_URL_PLACEHOLDER_HOST_RE.test(bareHost) ||
+    APPRISE_PLACEHOLDER_TOKEN_RE.test(decodeApprisePart(parsed.pathname))
+  ) {
     return {
-      message: 'Apprise server URLs pointing to cloud metadata endpoints are not allowed.',
+      message: 'Replace the placeholder in the Apprise server URL with your actual server address.',
     };
   }
-
   return null;
 }
+
+export const getAlertDestinationsAppriseServerUrlIssue = (
+  rawUrl: string,
+  options: { required?: boolean } = {},
+): AlertAppriseServerUrlIssue | null => validateAppriseServerUrl(rawUrl, true, options.required);
 
 export function getAlertDestinationsAppriseServerUrlNotice(
   rawUrl: string,
   skipTlsVerify = false,
 ): AlertAppriseServerUrlNotice | null {
   const trimmed = rawUrl.trim();
-  if (!trimmed || getAlertDestinationsAppriseServerUrlIssue(trimmed)) {
-    return null;
-  }
+  if (!trimmed || getAlertDestinationsAppriseServerUrlIssue(trimmed)) return null;
 
   let parsed: URL;
   try {
@@ -364,36 +384,32 @@ export function getAlertDestinationsAppriseServerUrlNotice(
     return null;
   }
 
-  let decodedPath = parsed.pathname;
-  try {
-    decodedPath = decodeURIComponent(parsed.pathname);
-  } catch {
-    // Keep raw pathname when percent-encoding is malformed.
-  }
-  const normalizedPath = decodedPath.replace(/\/+$/, '');
-  if (/\/notify$/i.test(normalizedPath)) {
-    const stripped = trimmed.replace(/(?:\/|%2f)notify(?:\/|%2f)*$/i, '');
+  const normalizedPath = decodeApprisePart(parsed.pathname).replace(/\/+$/, '');
+  const endpointOnlyMatch = /\/(notify|cfg|add|get|details|status)$/i.exec(normalizedPath);
+  if (endpointOnlyMatch) {
+    const segment = endpointOnlyMatch[1].toLowerCase();
+    const stripped = trimmed.replace(new RegExp(`(?:\\/|%2f)${segment}(?:\\/|%2f)*$`, 'i'), '');
     return {
-      message:
-        'Use the base Apprise server URL without /notify. Pulse appends /notify (or /notify/<config key>) automatically.',
+      message: `Use the base Apprise server URL without /${segment}. Pulse appends /notify (or /notify/<config key>) automatically.`,
       ...(stripped && stripped !== trimmed
         ? { actionLabel: 'Use base URL', suggestedUrl: stripped }
         : {}),
     };
   }
-  const notifyKeyMatch = /\/notify\/([^/]+)$/i.exec(normalizedPath);
-  if (notifyKeyMatch) {
-    const stripped = trimmed.replace(/(?:\/|%2f)notify(?:\/|%2f)[^/?#]+(?:\/|%2f)*$/i, '');
-    const key = notifyKeyMatch[1];
+  const keyedPathMatch = /\/(notify|cfg|add|get)\/([^/]+)$/i.exec(normalizedPath);
+  if (keyedPathMatch) {
+    const [, rawSegment, key] = keyedPathMatch;
+    const isNotify = rawSegment.toLowerCase() === 'notify';
+    const stripped = trimmed.replace(
+      new RegExp(`(?:\\/|%2f)${rawSegment}(?:\\/|%2f)[^/?#]+(?:\\/|%2f)*$`, 'i'),
+      '',
+    );
     return {
-      message:
-        'Pulse appends /notify/<config key> automatically. Use only the base Apprise server URL here and set Config key below.',
+      message: isNotify
+        ? 'Pulse appends /notify/<config key> automatically. Use only the base Apprise server URL here and set Config key below.'
+        : 'Use the base Apprise server URL, not the web UI config path. Set Config key below so Pulse posts to /notify/<config key>.',
       ...(stripped && stripped !== trimmed && key
-        ? {
-            actionLabel: 'Move key to Config key',
-            suggestedUrl: stripped,
-            suggestedConfigKey: key,
-          }
+        ? { actionLabel: 'Move key to Config key', suggestedUrl: stripped, suggestedConfigKey: key }
         : {}),
     };
   }
@@ -408,6 +424,18 @@ export function getAlertDestinationsAppriseServerUrlNotice(
   return null;
 }
 
+const isValidAppriseConfigKeyValue = (key: string): boolean =>
+  Boolean(key) &&
+  !hasAppriseControlOrWhitespace(key) &&
+  !/[/?#]/.test(key) &&
+  !APPRISE_PLACEHOLDER_TOKEN_RE.test(key) &&
+  !APPRISE_CONFIG_KEY_PLACEHOLDER_RE.test(key);
+
+const suggestAppriseConfigKey = (message: string, key: string): AlertAppriseFieldIssue =>
+  isValidAppriseConfigKeyValue(key)
+    ? { message, actionLabel: `Use "${key}"`, suggestedValue: key }
+    : { message };
+
 export function getAlertDestinationsAppriseConfigKeyIssue(
   rawKey: string,
 ): AlertAppriseFieldIssue | null {
@@ -416,14 +444,48 @@ export function getAlertDestinationsAppriseConfigKeyIssue(
   if (hasAppriseControlOrWhitespace(trimmed)) {
     return { message: 'Apprise config key cannot contain spaces or control characters.' };
   }
-  const notifyMatch = APPRISE_CONFIG_KEY_NOTIFY_PREFIX_RE.exec(trimmed);
-  if (notifyMatch) {
-    const key = notifyMatch[1];
-    return {
-      message: 'Enter only the config key without /notify/.',
-      actionLabel: `Use "${key}"`,
-      suggestedValue: key,
-    };
+  if (
+    APPRISE_PLACEHOLDER_TOKEN_RE.test(trimmed) ||
+    APPRISE_CONFIG_KEY_PLACEHOLDER_RE.test(trimmed)
+  ) {
+    return { message: 'Replace the placeholder with your actual Apprise config key.' };
+  }
+  const wrapped = APPRISE_WRAPPED_VALUE_RE.exec(trimmed);
+  const unwrapped = wrapped?.[2]?.trim();
+  if (unwrapped && isValidAppriseConfigKeyValue(unwrapped)) {
+    return suggestAppriseConfigKey(
+      'Remove surrounding quotes from the Apprise config key.',
+      unwrapped,
+    );
+  }
+  if (APPRISE_HTTP_SCHEME_RE.test(trimmed)) {
+    try {
+      const match = /\/(?:notify|cfg|add|get)\/([^/?#]+)\/*$/i.exec(
+        decodeApprisePart(new URL(trimmed).pathname),
+      );
+      if (match?.[1]) {
+        return suggestAppriseConfigKey(
+          'Enter only the config key, not the full Apprise URL.',
+          match[1],
+        );
+      }
+    } catch {
+      // Fall through to path-character check.
+    }
+  }
+  const pathMatch = APPRISE_CONFIG_KEY_PATH_RE.exec(trimmed);
+  if (pathMatch) {
+    return suggestAppriseConfigKey(
+      `Enter only the config key without /${pathMatch[1].toLowerCase()}/.`,
+      pathMatch[2],
+    );
+  }
+  const edgeTrimmed = trimmed.replace(/^\/+|\/+$/g, '');
+  if (trimmed !== edgeTrimmed && isValidAppriseConfigKeyValue(edgeTrimmed)) {
+    return suggestAppriseConfigKey(
+      'Enter only the config key without leading or trailing slashes.',
+      edgeTrimmed,
+    );
   }
   if (/[/?#]/.test(trimmed)) {
     return { message: 'Apprise config key cannot contain /, ?, or # characters.' };
@@ -439,6 +501,9 @@ export function getAlertDestinationsAppriseApiKeyHeaderIssue(rawHeader: string):
   }
   if (!APPRISE_API_KEY_HEADER_NAME_RE.test(trimmed)) {
     return 'API key header name must use standard HTTP header characters without spaces.';
+  }
+  if (APPRISE_RESERVED_API_KEY_HEADERS.has(trimmed.toLowerCase())) {
+    return 'Use an authentication header name (for example, X-API-KEY), not a reserved HTTP header.';
   }
   return null;
 }
@@ -459,6 +524,9 @@ export function getAlertDestinationsAppriseApiKeyIssue(config: AppriseApiKeyStat
   if (hasAppriseControlChar(config.apiKey)) {
     return 'Apprise API key cannot contain control characters or line breaks.';
   }
+  if (APPRISE_PLACEHOLDER_TOKEN_RE.test(config.apiKey.trim())) {
+    return 'Replace the placeholder with your actual Apprise API key.';
+  }
   return config.enabled === false ? null : savedAppriseApiKeyIssue(config);
 }
 
@@ -474,7 +542,6 @@ function savedAppriseApiKeyIssue(config: AppriseApiKeyState): string | null {
   }
   const trimmedServerUrl = config.serverUrl.trim();
   if (!isValidAppriseServerUrl(trimmedServerUrl)) return null;
-
   if (!appriseServerUrlKeepsOrigin(config.savedServerUrl, trimmedServerUrl)) {
     return ALERT_DESTINATIONS_APPRISE_API_KEY_REENTRY_ERROR;
   }
@@ -494,49 +561,68 @@ export const clampAppriseTimeoutSeconds = (value: number) =>
       )
     : APPRISE_TIMEOUT_DEFAULT_SECONDS;
 
+function getAlertDestinationsAppriseTargetIssue(targets: readonly string[]): string | null {
+  for (const target of targets) {
+    const beforeQuery = target.split('?', 1)[0] ?? target;
+    if (hasAppriseControlChar(target) || /\s/.test(beforeQuery)) {
+      return 'Put one Apprise target URL per line or separate them with commas. Targets cannot contain spaces.';
+    }
+    const wrapped = APPRISE_WRAPPED_VALUE_RE.exec(target);
+    const unwrapped = wrapped?.[2] ?? wrapped?.[3];
+    if (unwrapped && APPRISE_TARGET_SCHEME_RE.test(unwrapped)) {
+      return 'Remove surrounding quotes or brackets from Apprise delivery targets.';
+    }
+    if (APPRISE_PLACEHOLDER_TOKEN_RE.test(target)) {
+      return 'Replace placeholders in Apprise delivery targets with your actual credentials or URLs.';
+    }
+    if (!APPRISE_TARGET_SCHEME_RE.test(target)) {
+      return APPRISE_PLAIN_EMAIL_RE.test(target) || /^mailto:/i.test(target)
+        ? 'Prefix email targets with mailto:// (for example, mailto://user:pass@smtp.example.com).'
+        : 'Each Apprise target must include a service scheme (for example, tgram://, discord://, or mailto://).';
+    }
+  }
+  return null;
+}
+
 export function getAlertDestinationsAppriseTargetsNotice(config: {
   enabled: boolean;
   mode: 'cli' | 'http';
   targets: readonly string[];
 }) {
   if (!config.enabled) return null;
-  const dashCount = config.targets.filter((target) => target.startsWith('-')).length;
-  const validCount = config.targets.length - dashCount;
-  if (config.mode === 'cli' && validCount === 0) {
+  const nonDash = config.targets.filter((target) => !target.startsWith('-'));
+  const dashCount = config.targets.length - nonDash.length;
+  if (config.mode === 'cli' && nonDash.length === 0) {
     return dashCount > 0
       ? ALERT_DESTINATIONS_APPRISE_ONLY_DASH_TARGETS_ERROR
       : 'Add at least one delivery target URL to send Apprise notifications.';
   }
-  return dashCount > 0 ? ALERT_DESTINATIONS_APPRISE_SOME_DASH_TARGETS_WARNING : null;
+  return (
+    getAlertDestinationsAppriseTargetIssue(nonDash) ??
+    (dashCount > 0 ? ALERT_DESTINATIONS_APPRISE_SOME_DASH_TARGETS_WARNING : null)
+  );
 }
 
 export function getAlertDestinationsAppriseBlockingIssue(
-  config: {
+  config: AppriseApiKeyState & {
     enabled: boolean;
-    mode: 'cli' | 'http';
     targets: readonly string[];
-    serverUrl: string;
     configKey?: string;
-    apiKey: string;
     apiKeyHeader?: string;
-    hasApiKey: boolean;
-    skipTlsVerify: boolean;
-    savedServerUrl?: string;
-    savedSkipTlsVerify?: boolean;
   },
   options: { forTest?: boolean } = {},
 ): string | null {
   if (!config.enabled) {
     return options.forTest ? ALERT_DESTINATIONS_APPRISE_ENABLE_FOR_TEST_ERROR : null;
   }
+  const nonDashTargets = config.targets.filter((target) => !target.startsWith('-'));
   if (config.mode === 'cli') {
-    const validTargets = config.targets.filter((target) => !target.startsWith('-'));
-    if (validTargets.length === 0) {
+    if (nonDashTargets.length === 0) {
       return options.forTest
         ? ALERT_DESTINATIONS_APPRISE_MISSING_TARGETS_ERROR
         : getAlertDestinationsAppriseTargetsNotice(config);
     }
-    return null;
+    return getAlertDestinationsAppriseTargetIssue(nonDashTargets);
   }
   if (options.forTest && !config.serverUrl.trim()) {
     return ALERT_DESTINATIONS_APPRISE_MISSING_SERVER_URL_ERROR;
@@ -546,17 +632,19 @@ export function getAlertDestinationsAppriseBlockingIssue(
     getAlertDestinationsAppriseConfigKeyIssue(config.configKey ?? '')?.message ??
     getAlertDestinationsAppriseApiKeyIssue(config) ??
     getAlertDestinationsAppriseApiKeyHeaderIssue(config.apiKeyHeader ?? '') ??
+    getAlertDestinationsAppriseTargetIssue(nonDashTargets) ??
     null
   );
 }
 
-export function getAlertDestinationsAppriseValidationError(
+export const getAlertDestinationsAppriseValidationError = (
   type: 'disabled' | 'missingTargets' | 'missingServerUrl' | 'invalidServerUrl',
-) {
-  if (type === 'missingServerUrl') return ALERT_DESTINATIONS_APPRISE_MISSING_SERVER_URL_ERROR;
-  if (type === 'invalidServerUrl') return ALERT_DESTINATIONS_APPRISE_INVALID_SERVER_URL_ERROR;
-  return getAlertDestinationsAppriseTestError(type);
-}
+) =>
+  type === 'missingServerUrl'
+    ? ALERT_DESTINATIONS_APPRISE_MISSING_SERVER_URL_ERROR
+    : type === 'invalidServerUrl'
+      ? ALERT_DESTINATIONS_APPRISE_INVALID_SERVER_URL_ERROR
+      : getAlertDestinationsAppriseTestError(type);
 
 export const getAlertDestinationsEmailTestFailure = () => ALERT_DESTINATIONS_EMAIL_TEST_FAILURE;
 export const getAlertDestinationsAppriseTestFailure = () => ALERT_DESTINATIONS_APPRISE_TEST_FAILURE;
@@ -570,20 +658,16 @@ type DeliveryHealthStatus = {
 };
 
 const storageWarning = 'Pulse cannot save delivery records';
-
-function storageIsOnlyCause(input: DeliveryHealthStatus) {
-  return (
-    input.storageUnsettled &&
-    !input.configurationUnavailable &&
-    !input.storageBootstrapUnavailable &&
-    !input.occurrenceUnavailable
-  );
-}
+const storageIsOnlyCause = (input: DeliveryHealthStatus) =>
+  input.storageUnsettled &&
+  !input.configurationUnavailable &&
+  !input.storageBootstrapUnavailable &&
+  !input.occurrenceUnavailable;
 
 export function getAlertDestinationsDeliveryHealthTitle(input: DeliveryHealthStatus) {
-  if (input.status === 'degraded') return ALERT_DESTINATIONS_DELIVERY_DEGRADED_TITLE;
+  if (input.status === 'degraded') return 'Notification delivery needs attention';
   if (input.occurrenceUnavailable && input.storageUnsettled) return 'Delivery paused';
-  return storageIsOnlyCause(input) ? storageWarning : ALERT_DESTINATIONS_DELIVERY_UNAVAILABLE_TITLE;
+  return storageIsOnlyCause(input) ? storageWarning : 'Notification delivery status is unavailable';
 }
 
 type AlertDestinationsDeliveryHealthInput = DeliveryHealthStatus & {
@@ -621,7 +705,7 @@ function getRetainedDeliveryOutcomes(input: AlertDestinationsRetainedOutcomesInp
   return outcomes.join(' and ') || 'A failed delivery';
 }
 
-const DELIVERY_FAILURE_CLASS_ORDER = [
+const ACTIONABLE_FAILURE_CLASSES = [
   'authentication',
   'rate_limited',
   'connectivity',
@@ -629,13 +713,10 @@ const DELIVERY_FAILURE_CLASS_ORDER = [
   'configuration',
   'rejected',
   'server_error',
-  'unknown',
 ] as const;
-
-// Mirrors NotificationFailureClass.Retryable in
-// internal/notifications/failure_class.go: these causes stop retrying as soon
-// as they are recognised. Any other class, including one the frontend does not
-// know yet, is retried by the backend.
+const DELIVERY_FAILURE_CLASS_ORDER: readonly string[] = [...ACTIONABLE_FAILURE_CLASSES, 'unknown'];
+// Mirrors NotificationFailureClass.Retryable in internal/notifications/failure_class.go:
+// these causes stop retrying as soon as they are recognised.
 const DELIVERY_FAILURE_CLASSES_NOT_RETRIED: ReadonlySet<string> = new Set([
   'authentication',
   'configuration',
@@ -643,16 +724,13 @@ const DELIVERY_FAILURE_CLASSES_NOT_RETRIED: ReadonlySet<string> = new Set([
   'tls',
 ]);
 
-export function isDeliveryFailureClassNotRetried(failureClass?: string): boolean {
-  return Boolean(failureClass && DELIVERY_FAILURE_CLASSES_NOT_RETRIED.has(failureClass));
-}
+export const isDeliveryFailureClassNotRetried = (failureClass?: string): boolean =>
+  Boolean(failureClass && DELIVERY_FAILURE_CLASSES_NOT_RETRIED.has(failureClass));
 
 // A permanent error can end a retry after an earlier attempt lost its reply.
-export function isUnretriedDeliveryFailure(
+export const isUnretriedDeliveryFailure = (
   entry: Pick<NotificationDeliveryLogEntry, 'attempts' | 'failureClass'>,
-): boolean {
-  return entry.attempts === 1 && isDeliveryFailureClassNotRetried(entry.failureClass);
-}
+): boolean => entry.attempts === 1 && isDeliveryFailureClassNotRetried(entry.failureClass);
 
 export function compareDeliveryFailureClasses(
   leftKey: string,
@@ -662,9 +740,7 @@ export function compareDeliveryFailureClasses(
 ): number {
   if (rightCount !== leftCount) return rightCount - leftCount;
   const rank = (key: string) => {
-    const idx = DELIVERY_FAILURE_CLASS_ORDER.indexOf(
-      key as (typeof DELIVERY_FAILURE_CLASS_ORDER)[number],
-    );
+    const idx = DELIVERY_FAILURE_CLASS_ORDER.indexOf(key);
     return idx === -1 ? DELIVERY_FAILURE_CLASS_ORDER.length : idx;
   };
   return rank(leftKey) - rank(rightKey);
@@ -742,40 +818,21 @@ export function getAlertDestinationsDeliveryFailureBreakdown(
     }));
 }
 
+const DELIVERY_QUEUE_METRIC_SPECS = [
+  { key: 'failed', label: 'Failed', tone: 'danger', terminal: true },
+  { key: 'deadLetter', label: 'Retries stopped', tone: 'danger', terminal: true },
+  { key: 'pending', label: 'Queued', tone: 'warning', terminal: false },
+  { key: 'sending', label: 'Sending', tone: 'info', terminal: false },
+  { key: 'sent', label: 'Sent', tone: 'success', terminal: false },
+] as const;
+
 export function getAlertDestinationsDeliveryQueueMetrics(
-  health: {
-    failed: number;
-    deadLetter: number;
-    pending: number;
-    sending: number;
-    sent: number;
-  },
+  health: Record<AlertDeliveryQueueMetric['key'], number>,
   options?: { terminalOnly?: boolean },
 ): AlertDeliveryQueueMetric[] {
-  const metrics: AlertDeliveryQueueMetric[] = [];
-  if (health.failed > 0) {
-    metrics.push({ key: 'failed', label: 'Failed', count: health.failed, tone: 'danger' });
-  }
-  if (health.deadLetter > 0) {
-    metrics.push({
-      key: 'deadLetter',
-      label: 'Retries stopped',
-      count: health.deadLetter,
-      tone: 'danger',
-    });
-  }
-  if (!options?.terminalOnly) {
-    if (health.pending > 0) {
-      metrics.push({ key: 'pending', label: 'Queued', count: health.pending, tone: 'warning' });
-    }
-    if (health.sending > 0) {
-      metrics.push({ key: 'sending', label: 'Sending', count: health.sending, tone: 'info' });
-    }
-    if (health.sent > 0) {
-      metrics.push({ key: 'sent', label: 'Sent', count: health.sent, tone: 'success' });
-    }
-  }
-  return metrics;
+  return DELIVERY_QUEUE_METRIC_SPECS.filter(
+    ({ key, terminal }) => health[key] > 0 && (!options?.terminalOnly || terminal),
+  ).map(({ key, label, tone }) => ({ key, label, count: health[key], tone }));
 }
 
 function onlyAutomaticRetries(input: AlertDestinationsRetainedOutcomesInput) {
@@ -867,19 +924,19 @@ export function getAlertDestinationsDeliveryHealthDescription(
   return onlyAutomaticRetries(input) ? `${lead} Check the errors marked Retrying.` : lead;
 }
 
-export const getAlertDestinationsDeliveryRefreshLabel = () =>
-  ALERT_DESTINATIONS_DELIVERY_REFRESH_LABEL;
-export const getAlertDestinationsDeliveryRetryLabel = () => ALERT_DESTINATIONS_DELIVERY_RETRY_LABEL;
+const ALERT_DESTINATIONS_DELIVERY_RETRY_CONFIRM_LABEL = 'Confirm retry';
+const ALERT_DESTINATIONS_DELIVERY_DISMISS_CONFIRM_LABEL = 'Confirm dismiss';
+const ALERT_DESTINATIONS_DELIVERY_CONFIRM_CANCEL_LABEL = 'Cancel';
+export const getAlertDestinationsDeliveryRefreshLabel = () => 'Refresh delivery status';
+export const getAlertDestinationsDeliveryRetryLabel = () => 'Retry retained deliveries';
 export const getAlertDestinationsDeliveryRetryConfirmLabel = () =>
   ALERT_DESTINATIONS_DELIVERY_RETRY_CONFIRM_LABEL;
-export const getAlertDestinationsDeliveryDismissLabel = () =>
-  ALERT_DESTINATIONS_DELIVERY_DISMISS_LABEL;
+export const getAlertDestinationsDeliveryDismissLabel = () => 'Dismiss retained failures';
 export const getAlertDestinationsDeliveryDismissConfirmLabel = () =>
   ALERT_DESTINATIONS_DELIVERY_DISMISS_CONFIRM_LABEL;
 export const getAlertDestinationsDeliveryConfirmCancelLabel = () =>
   ALERT_DESTINATIONS_DELIVERY_CONFIRM_CANCEL_LABEL;
-export const getAlertDestinationsDeliveryReviewLabel = () =>
-  ALERT_DESTINATIONS_DELIVERY_REVIEW_LABEL;
+export const getAlertDestinationsDeliveryReviewLabel = () => 'Review delivery activity';
 
 export function getAlertDestinationsDeliveryRetryConfirmation(
   count: number,
@@ -893,24 +950,12 @@ export function getAlertDestinationsDeliveryRetryConfirmation(
       'If you changed settings in Pulse, dismiss the old failures. Otherwise fix the cause at the destination first.',
     );
   }
-  if (options?.hasRateLimited) {
-    parts.push('Wait for any rate limits to clear.');
-  }
+  if (options?.hasRateLimited) parts.push('Wait for any rate limits to clear.');
   return parts.join(' ');
 }
 
-export function getAlertDestinationsDeliveryDismissConfirmation(count: number, retrying = 0) {
-  const question =
-    count === 1 ? 'Dismiss 1 failed delivery?' : `Dismiss all ${count} failed deliveries?`;
-  const effect = count === 1 ? 'Pulse will not resend it.' : 'Pulse will not resend them.';
-  const otherRetries = retrying > 0 ? ' Other retries will continue.' : '';
-  return `${question} ${effect}${otherRetries} Delivery history remains available.`;
-}
-
-const ALERT_DESTINATIONS_DELIVERY_LOG_TITLE = 'Recent delivery activity';
-const ALERT_DESTINATIONS_DELIVERY_LOG_EMPTY = 'No alert deliveries were attempted in this window.';
-const ALERT_DESTINATIONS_DELIVERY_LOG_UNAVAILABLE =
-  'Pulse could not read the delivery log. Refresh to check delivery attempts.';
+export const getAlertDestinationsDeliveryDismissConfirmation = (count: number, retrying = 0) =>
+  `${count === 1 ? 'Dismiss 1 failed delivery? Pulse will not resend it.' : `Dismiss all ${count} failed deliveries? Pulse will not resend them.`}${retrying > 0 ? ' Other retries will continue.' : ''} Delivery history remains available.`;
 
 export const getAlertDestinationsHeldEventsUnavailable = () =>
   'Pulse could not read held or deferred notifications. Refresh to try again.';
@@ -918,59 +963,50 @@ export const getAlertDestinationsDeliveryLogLoading = (includeHeld = false) =>
   includeHeld ? 'Loading delivery activity...' : 'Loading delivery attempts...';
 export const getAlertDestinationsHeldEventsLoading = () =>
   'Loading held and deferred notifications...';
-export const getAlertDestinationsDeliveryLogTitle = () => ALERT_DESTINATIONS_DELIVERY_LOG_TITLE;
-
-export function getAlertDestinationsDeliveryLogDescription(
+export const getAlertDestinationsDeliveryLogTitle = () => 'Recent delivery activity';
+export const getAlertDestinationsDeliveryLogDescription = (
   completedRetentionDays: number,
   deadLetterRetentionDays: number,
-) {
-  return `Pulse keeps completed attempts for ${completedRetentionDays} days and stopped retries for ${deadLetterRetentionDays} days. A retry after a lost reply can send a second copy.`;
-}
-
-export function getAlertDestinationsDeliveryLogEmpty() {
-  return ALERT_DESTINATIONS_DELIVERY_LOG_EMPTY;
-}
-
-export function getAlertDestinationsDeliveryLogUnavailable(includeHeld = false) {
-  return includeHeld
+) =>
+  `Pulse keeps completed attempts for ${completedRetentionDays} days and stopped retries for ${deadLetterRetentionDays} days. A retry after a lost reply can send a second copy.`;
+export const getAlertDestinationsDeliveryLogEmpty = () =>
+  'No alert deliveries were attempted in this window.';
+export const getAlertDestinationsDeliveryLogUnavailable = (includeHeld = false) =>
+  includeHeld
     ? 'Could not load delivery activity. Refresh to try again.'
-    : ALERT_DESTINATIONS_DELIVERY_LOG_UNAVAILABLE;
-}
+    : 'Pulse could not read the delivery log. Refresh to check delivery attempts.';
 
 // A later success says nothing about whether the first attempt arrived.
 const POSSIBLE_DUPLICATE = 'Possible duplicate';
 
 type AlertDeliveryLogOutcome = 'sent' | 'retry' | 'failed' | 'dead_letter' | 'cancelled';
 
+const DELIVERY_FOLLOWUP_LABELS: Record<
+  NonNullable<NotificationDeliveryLogEntry['followUp']>,
+  string
+> = {
+  sent: 'Sent later',
+  cancelled: 'Cancelled later',
+  retried: 'Earlier attempt',
+  requeued: 'Retry queued',
+};
+const DELIVERY_OUTCOME_LABELS: Record<AlertDeliveryLogOutcome, string> = {
+  sent: 'Sent',
+  retry: 'Retrying',
+  dead_letter: 'Failed, retries stopped',
+  cancelled: 'Cancelled',
+  failed: 'Failed',
+};
+
 // One plain-language label per outcome. "Dead letter" is queue jargon; what a
 // user needs to know is that Pulse stopped retrying.
-export function getAlertDeliveryLogOutcomeLabel(
+export const getAlertDeliveryLogOutcomeLabel = (
   outcome: AlertDeliveryLogOutcome,
   followUp?: NotificationDeliveryLogEntry['followUp'],
-) {
-  switch (followUp) {
-    case 'sent':
-      return 'Sent later';
-    case 'cancelled':
-      return 'Cancelled later';
-    case 'retried':
-      return 'Earlier attempt';
-    case 'requeued':
-      return 'Retry queued';
-  }
-  switch (outcome) {
-    case 'sent':
-      return 'Sent';
-    case 'retry':
-      return 'Retrying';
-    case 'dead_letter':
-      return 'Failed, retries stopped';
-    case 'cancelled':
-      return 'Cancelled';
-    default:
-      return 'Failed';
-  }
-}
+) =>
+  (followUp ? DELIVERY_FOLLOWUP_LABELS[followUp] : undefined) ??
+  DELIVERY_OUTCOME_LABELS[outcome] ??
+  'Failed';
 
 export const PARTIAL_EMAIL_LABEL = 'Sent to some';
 const PARTIAL_EMAIL_CODE = 'some_recipients_refused';
@@ -978,24 +1014,30 @@ const PARTIAL_EMAIL_CODE = 'some_recipients_refused';
 type DeliveryEvidence = Pick<
   NotificationDeliveryLogEntry,
   'failureClass' | 'connectionIssue' | 'emailRefusal' | 'followUp'
-> & {
-  type?: string;
-  success?: boolean;
-  outcome?: string;
-  reason?: string;
-};
+> & { type?: string; success?: boolean; outcome?: string; reason?: string };
+
+const isEmailDeliveryType = (type?: string) => type === 'email' || type === 'email_resolved';
+const isAppriseDeliveryType = (type?: string) => type === 'apprise' || type === 'apprise_resolved';
 
 // A successful SMTP transaction can still have a rejected recipient.
 // A rejection alone, or the text of a server response, cannot establish that.
 export function isPartialEmailDelivery(entry: DeliveryEvidence) {
   if (entry.failureClass !== 'rejected') return false;
   if (entry.reason === PARTIAL_EMAIL_CODE) return !entry.type || entry.type === 'email';
-  return (
-    entry.success === true &&
-    entry.outcome === 'sent' &&
-    (entry.type === 'email' || entry.type === 'email_resolved')
-  );
+  return entry.success === true && entry.outcome === 'sent' && isEmailDeliveryType(entry.type);
 }
+
+const EMAIL_REFUSAL_DIAGNOSES: Record<NotificationEmailRefusal, { label: string; step: string }> = {
+  sender: { label: 'Sender refused', step: 'Use a From address this mail server allows.' },
+  recipient: {
+    label: 'Recipient refused',
+    step: 'Check the recipient addresses and sending permissions.',
+  },
+  message: {
+    label: 'Message refused',
+    step: 'Check the mail server’s size limit and content rules.',
+  },
+};
 
 // The filter still describes the whole class. Each attempt can narrow
 // that down using the reply or connection problem the sender recorded.
@@ -1007,56 +1049,41 @@ export function getAlertDeliveryLogDiagnosis(entry: DeliveryEvidence) {
       step: 'Send a test email to check for refused addresses.',
     };
   }
-  if (failureClass === 'rejected' && (type === 'email' || type === 'email_resolved')) {
-    switch (entry.emailRefusal) {
-      case 'sender':
-        return {
-          label: 'Sender refused',
-          step: 'Use a From address this mail server allows.',
-        };
-      case 'recipient':
-        return {
-          label: 'Recipient refused',
-          step: 'Check the recipient addresses and sending permissions.',
-        };
-      case 'message':
-        return {
-          label: 'Message refused',
-          step: 'Check the mail server’s size limit and content rules.',
-        };
-    }
+  if (failureClass === 'rejected' && isEmailDeliveryType(type) && entry.emailRefusal) {
+    return EMAIL_REFUSAL_DIAGNOSES[entry.emailRefusal];
   }
   if (failureClass === 'connectivity') {
-    if ((type === 'email' || type === 'email_resolved') && entry.emailRefusal === 'recipient') {
+    if (isEmailDeliveryType(type) && entry.emailRefusal === 'recipient') {
       return {
         label: 'Recipient refused',
         step: 'Connection lost before delivery. Check the recipient list.',
       };
     }
-    switch (connectionIssue) {
-      case 'dns':
-        return {
-          label: 'Name lookup failed',
-          step: 'Check the hostname and DNS on the Pulse server.',
-        };
-      case 'refused':
-        return {
-          label: 'Connection refused',
-          step: 'Check that the service is running on the configured port.',
-        };
-      case 'timeout':
-        return {
-          label: 'Timed out',
-          step:
-            type === 'apprise' || type === 'apprise_resolved'
-              ? 'Check for the message, then check the Apprise targets and timeout.'
-              : 'Check for the message, then check how quickly the service responds.',
-        };
-      case 'interrupted':
-        return {
-          label: followUp === 'sent' ? POSSIBLE_DUPLICATE : 'No complete reply',
-          step: 'Check for the message before retrying.',
-        };
+    if (connectionIssue === 'dns') {
+      return {
+        label: 'Name lookup failed',
+        step: 'Check the hostname and DNS on the Pulse server.',
+      };
+    }
+    if (connectionIssue === 'refused') {
+      return {
+        label: 'Connection refused',
+        step: 'Check that the service is running on the configured port.',
+      };
+    }
+    if (connectionIssue === 'timeout') {
+      return {
+        label: 'Timed out',
+        step: isAppriseDeliveryType(type)
+          ? 'Check for the message, then check the Apprise targets and timeout.'
+          : 'Check for the message, then check how quickly the service responds.',
+      };
+    }
+    if (connectionIssue === 'interrupted') {
+      return {
+        label: followUp === 'sent' ? POSSIBLE_DUPLICATE : 'No complete reply',
+        step: 'Check for the message before retrying.',
+      };
     }
   }
   return {
@@ -1067,70 +1094,58 @@ export function getAlertDeliveryLogDiagnosis(entry: DeliveryEvidence) {
   };
 }
 
-export function getAlertDeliveryLogFailureClassLabel(
+const DELIVERY_FAILURE_CLASS_LABELS: Record<string, string> = {
+  authentication: 'Authentication failure',
+  rate_limited: 'Rate limited',
+  connectivity: 'Connectivity failure',
+  tls: 'TLS failure',
+  configuration: 'Configuration problem',
+  rejected: 'Rejected by destination',
+  server_error: 'Destination server error',
+};
+
+export const getAlertDeliveryLogFailureClassLabel = (
   failureClass: string,
   followUp?: NotificationDeliveryLogEntry['followUp'],
-) {
-  const labels: Record<string, string> = {
-    authentication: 'Authentication failure',
-    rate_limited: 'Rate limited',
-    connectivity: 'Connectivity failure',
-    tls: 'TLS failure',
-    configuration: 'Configuration problem',
-    rejected: 'Rejected by destination',
-    server_error: 'Destination server error',
-    unknown: followUp === 'sent' ? POSSIBLE_DUPLICATE : 'Delivery unconfirmed',
-  };
-  return labels[failureClass] ?? labels.unknown;
-}
+) =>
+  DELIVERY_FAILURE_CLASS_LABELS[failureClass] ??
+  (followUp === 'sent' ? POSSIBLE_DUPLICATE : 'Delivery unconfirmed');
 
-export function getAlertDeliveryLogFailureClassGuidance(failureClass: string) {
-  return DELIVERY_FAILURE_CLASS_GUIDANCE[failureClass] ?? DELIVERY_FAILURE_CLASS_GUIDANCE.unknown;
-}
+export const getAlertDeliveryLogFailureClassGuidance = (failureClass: string) =>
+  DELIVERY_FAILURE_CLASS_GUIDANCE[failureClass] ?? DELIVERY_FAILURE_CLASS_GUIDANCE.unknown;
+
+const DELIVERY_NEXT_STEPS: Record<string, string> = {
+  authentication: 'Check the login, token and permissions for this destination.',
+  rate_limited: 'Wait for the provider’s limit to reset before testing again.',
+  tls: 'Check that the certificate is trusted, current and matches the server name.',
+  configuration: 'Check the address and required fields in the destination settings.',
+};
 
 // A single failure can appear before the delivery health warning. Give the
 // operator a first check alongside the attempt, even without a cause filter.
 export function getAlertDeliveryLogNextStep(failureClass: string, type: string) {
-  const email = type === 'email' || type === 'email_resolved';
-  const apprise = type === 'apprise' || type === 'apprise_resolved';
-  switch (failureClass) {
-    case 'authentication':
-      return 'Check the login, token and permissions for this destination.';
-    case 'rate_limited':
-      return 'Wait for the provider’s limit to reset before testing again.';
-    case 'connectivity':
-      if (apprise) {
-        return 'Check the Apprise server or local command and the timeout. If a reply was lost, look for the message before retrying.';
-      }
-      return 'Check the address and port from the Pulse server. If a reply was lost, look for the message before retrying.';
-    case 'tls':
-      return 'Check that the certificate is trusted, current and matches the server name.';
-    case 'configuration':
-      return 'Check the address and required fields in the destination settings.';
-    case 'rejected':
-      return email
-        ? 'Check the sender, recipients and message size limit.'
-        : 'Check the destination URL, message format and size limit.';
-    case 'server_error':
-      if (apprise) {
-        return 'Check the Apprise service and its targets. Some targets may already have the message.';
-      }
-      return 'Check whether the destination service is running and accepting messages.';
-    default:
-      return email
-        ? 'Check the inbox before retrying.'
-        : 'Check the destination for the message before retrying.';
+  if (failureClass in DELIVERY_NEXT_STEPS) return DELIVERY_NEXT_STEPS[failureClass];
+  if (failureClass === 'connectivity') {
+    return isAppriseDeliveryType(type)
+      ? 'Check the Apprise server or local command and the timeout. If a reply was lost, look for the message before retrying.'
+      : 'Check the address and port from the Pulse server. If a reply was lost, look for the message before retrying.';
   }
+  if (failureClass === 'rejected') {
+    return isEmailDeliveryType(type)
+      ? 'Check the sender, recipients and message size limit.'
+      : 'Check the destination URL, message format and size limit.';
+  }
+  if (failureClass === 'server_error') {
+    return isAppriseDeliveryType(type)
+      ? 'Check the Apprise service and its targets. Some targets may already have the message.'
+      : 'Check whether the destination service is running and accepting messages.';
+  }
+  return isEmailDeliveryType(type)
+    ? 'Check the inbox before retrying.'
+    : 'Check the destination for the message before retrying.';
 }
 
-export type AlertDestinationTestFailureClass =
-  | 'authentication'
-  | 'rate_limited'
-  | 'connectivity'
-  | 'tls'
-  | 'configuration'
-  | 'rejected'
-  | 'server_error';
+export type AlertDestinationTestFailureClass = (typeof ACTIONABLE_FAILURE_CLASSES)[number];
 
 export type AlertDestinationTestResult = {
   detail?: string;
@@ -1258,26 +1273,16 @@ export const getAlertDestinationTestDismissDescription = (destination?: string) 
     ? t('alerts.delivery.test.dismissFor', { destination })
     : t('alerts.delivery.test.dismissResult');
 
-const ACTIONABLE_TEST_FAILURE_CLASSES: ReadonlySet<AlertDestinationTestFailureClass> = new Set([
-  'authentication',
-  'rate_limited',
-  'connectivity',
-  'tls',
-  'configuration',
-  'rejected',
-  'server_error',
-]);
+const ACTIONABLE_TEST_FAILURE_CLASSES: ReadonlySet<string> = new Set(ACTIONABLE_FAILURE_CLASSES);
 
 // Destination test failure classes come solely from the server's authoritative
 // notification classifier (ClassifyNotificationFailureError / ClassFromHTTPStatus).
-// Never infer classes in the browser from error prose; omit badges and guidance
-// when the server returned "unknown" or omitted failureClass.
+// Never infer classes in the browser from error prose.
 export function normalizeAlertDestinationTestFailureClass(
   failureClass?: unknown,
 ): AlertDestinationTestFailureClass | null {
-  if (typeof failureClass !== 'string') return null;
-  const normalized = failureClass.trim();
-  return ACTIONABLE_TEST_FAILURE_CLASSES.has(normalized as AlertDestinationTestFailureClass)
+  const normalized = typeof failureClass === 'string' ? failureClass.trim() : '';
+  return ACTIONABLE_TEST_FAILURE_CLASSES.has(normalized)
     ? (normalized as AlertDestinationTestFailureClass)
     : null;
 }
@@ -1291,28 +1296,23 @@ export function createAlertDestinationTestErrorResult(
   const normalized = normalizeAlertDestinationTestFailureClass(failureClass);
   const trimmedMessage = message.trim() || 'Test notification failed.';
   const trimmedDetail = detail?.trim() || '';
-  const distinctDetail =
-    trimmedDetail && trimmedDetail !== trimmedMessage ? trimmedDetail : undefined;
   return {
     status: 'error',
     message: trimmedMessage,
-    detail: distinctDetail,
+    detail: trimmedDetail && trimmedDetail !== trimmedMessage ? trimmedDetail : undefined,
     failureClass: normalized,
     connectionIssue: notificationConnectionIssue(normalized, connectionIssue),
   };
 }
 
-export function markAlertDestinationTestResultEdited(
+export const markAlertDestinationTestResultEdited = (
   current: AlertDestinationTestResult | null,
-): AlertDestinationTestResult | null {
-  if (!current) return null;
-  if (current.status !== 'error') return null;
-  if (current.staleAfterEdit) return current;
-  return {
-    ...current,
-    staleAfterEdit: true,
-  };
-}
+): AlertDestinationTestResult | null =>
+  !current || current.status !== 'error'
+    ? null
+    : current.staleAfterEdit
+      ? current
+      : { ...current, staleAfterEdit: true };
 
 export type AlertDestinationsDeliveryPausedReason = 'detection_off' | 'not_activated' | 'snoozed';
 
