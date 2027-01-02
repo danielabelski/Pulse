@@ -8,6 +8,7 @@ import {
   type PatrolDigest,
 } from '@/api/patrol';
 import { Button, ButtonLink } from '@/components/shared/Button';
+import { eventBus } from '@/stores/events';
 import { formatRelativeTime } from '@/utils/format';
 import { useRelativeTimeNow } from '@/utils/relativeTimeClock';
 import { isPatrolReadUnavailable } from './patrolReadAccess';
@@ -283,10 +284,17 @@ export function PatrolWeeklyDigestCard(
     const refresh = () => {
       if (document.visibilityState === 'visible') void load(true);
     };
+    const offOrg = eventBus.on('org_switched', () => {
+      latest += 1;
+      setDigest(null);
+      setError('');
+      void load();
+    });
     const timer = window.setInterval(refresh, REFRESH_INTERVAL_MS);
     document.addEventListener('visibilitychange', refresh);
     onCleanup(() => {
       latest++;
+      offOrg();
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     });

@@ -15,6 +15,7 @@ import { MetadataBadge } from '@/components/shared/MetadataBadge';
 import { actionInboxStore } from '@/stores/actionInbox';
 import { aiAvailabilityStore } from '@/stores/aiAvailability';
 import { aiIntelligenceStore } from '@/stores/aiIntelligence';
+import { eventBus } from '@/stores/events';
 import { patrolIsOffered } from '@/stores/patrolAvailability';
 import { patrolRoundsStore } from '@/stores/patrolRounds';
 import { usePatrolIntelligenceState } from './usePatrolIntelligenceState';
@@ -124,6 +125,16 @@ export function PatrolIntelligenceSurface() {
   // restored on return: a selection survives a look at Activity, and a closed
   // one cannot come back.
   let inboxSearch = '';
+  const offOrg = eventBus.on('org_switched', () => {
+    inboxSearch = '';
+    if (alertReviewOpen() || parsePatrolAttentionItemId(location.search)) closeAlertReview();
+    else setAlertReviewOpen(false);
+    setFindingResourceScope(undefined);
+    setFindingsOpen(false);
+    setConnectingAI(false);
+    setSettingUp(false);
+  });
+  onCleanup(offOrg);
   const activateView = (view: PatrolWorkspaceView, focus = false) => {
     if (activeView() !== view) {
       if (activeView() === 'inbox') inboxSearch = window.location.search;

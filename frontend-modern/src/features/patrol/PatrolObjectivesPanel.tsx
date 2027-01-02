@@ -30,6 +30,7 @@ import {
 import { StatusIndicatorBadge } from '@/components/shared/StatusIndicatorBadge';
 import { buildResourcePagePath } from '@/features/platformNavigation/resourcePagePath';
 import { useResources } from '@/hooks/useResources';
+import { eventBus } from '@/stores/events';
 import type { Resource } from '@/types/resource';
 import { formatRelativeTime } from '@/utils/format';
 import { focusWhenShown } from '@/utils/focusRescue';
@@ -113,6 +114,8 @@ export const PatrolObjectivesPanel: Component = () => {
   const objectives = () => state.objectives;
   let loaded = false;
   let latestRequest = 0;
+  let mutationGeneration = 0;
+  let disposed = false;
   const [loading, setLoading] = createSignal(true);
   const [loadError, setLoadError] = createSignal('');
   const [dialogOpen, setDialogOpen] = createSignal(false);
@@ -122,9 +125,17 @@ export const PatrolObjectivesPanel: Component = () => {
   const [selectedResources, setSelectedResources] = createSignal<SelectedResource[]>([]);
   const [scopeOpen, setScopeOpen] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
-  const [mutatingId, setMutatingId] = createSignal('');
+  const [mutatingIds, setMutatingIds] = createSignal<ReadonlySet<string>>(new Set<string>());
   const [confirmingDeleteId, setConfirmingDeleteId] = createSignal('');
   const scopePanelId = createUniqueId();
+  const isMutating = (id: string) => mutatingIds().has(id);
+  const setMutating = (id: string, busy: boolean) =>
+    setMutatingIds((current) => {
+      const next = new Set(current);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
 
   const resourceById = createMemo(
     () => new Map(resources().map((resource) => [resource.id, resource])),
@@ -143,37 +154,25 @@ export const PatrolObjectivesPanel: Component = () => {
   });
 
   const loadObjectives = async (quiet = false) => {
+    if (disposed) return;
     if (!quiet) setLoading(true);
     const request = ++latestRequest;
     try {
       const next = await getPatrolObjectives();
-      if (request !== latestRequest) return;
+      if (disposed || request !== latestRequest) return;
       // Update in place, so a refresh never replaces a row someone is using.
       setState('objectives', reconcile(next, { key: 'id' }));
       loaded = true;
       setLoadError('');
     } catch (error) {
       // One missed refresh is no reason to take the list off the screen.
-      if (request === latestRequest && !(quiet && loaded)) {
+      if (!disposed && request === latestRequest && !(quiet && loaded)) {
         setLoadError(formatObjectiveError(error));
       }
     } finally {
-      if (!quiet) setLoading(false);
+      if (!disposed && !quiet && request === latestRequest) setLoading(false);
     }
   };
-
-  onMount(() => {
-    void loadObjectives();
-    const refresh = () => {
-      if (document.visibilityState === 'visible' && !dialogOpen()) void loadObjectives(true);
-    };
-    const timer = window.setInterval(refresh, 15_000);
-    document.addEventListener('visibilitychange', refresh);
-    onCleanup(() => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    });
-  });
 
   const resetForm = () => {
     setEditing(null);
@@ -183,6 +182,35 @@ export const PatrolObjectivesPanel: Component = () => {
     setScopeOpen(false);
     setSaving(false);
   };
+
+  onMount(() => {
+    void loadObjectives();
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && !dialogOpen()) void loadObjectives(true);
+    };
+    const offOrg = eventBus.on('org_switched', () => {
+      latestRequest += 1;
+      mutationGeneration += 1;
+      loaded = false;
+      setState('objectives', []);
+      setLoadError('');
+      setDialogOpen(false);
+      resetForm();
+      setMutatingIds(new Set<string>());
+      setConfirmingDeleteId('');
+      void loadObjectives();
+    });
+    const timer = window.setInterval(refresh, 15_000);
+    document.addEventListener('visibilitychange', refresh);
+    onCleanup(() => {
+      disposed = true;
+      latestRequest += 1;
+      mutationGeneration += 1;
+      offOrg();
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    });
+  });
 
   const restoreDialogFocus = () => {
     const target = dialogReturnFocus;
@@ -210,7 +238,7 @@ export const PatrolObjectivesPanel: Component = () => {
   };
 
   const openEdit = (objective: PatrolObjective, trigger: HTMLElement) => {
-    if (!canManageObjectives()) return;
+    if (!canManageObjectives() || isMutating(objective.id)) return;
     setConfirmingDeleteId('');
     dialogReturnFocus = trigger;
     // A copy, so that a refresh can't change the revision being edited.
@@ -231,9 +259,10 @@ export const PatrolObjectivesPanel: Component = () => {
   };
 
   const saveObjective = async () => {
-    if (!canManageObjectives()) return;
+    if (!canManageObjectives() || saving()) return;
     const normalizedBrief = brief().trim();
     if (!normalizedBrief) return;
+    const generation = mutationGeneration;
     setSaving(true);
     try {
       const current = editing();
@@ -244,9 +273,11 @@ export const PatrolObjectivesPanel: Component = () => {
       };
       if (current) {
         await updatePatrolObjective(current.id, { revision: current.revision, ...payload });
+        if (disposed || generation !== mutationGeneration) return;
         showSuccess('Instruction saved', 'Patrol is working out how to watch it.');
       } else {
         await createPatrolObjective(payload);
+        if (disposed || generation !== mutationGeneration) return;
         showSuccess('Instruction added', 'Patrol is working out how to watch it.');
       }
       setDialogOpen(false);
@@ -254,22 +285,26 @@ export const PatrolObjectivesPanel: Component = () => {
       restoreDialogFocus();
       await loadObjectives(true);
     } catch (error) {
+      if (disposed || generation !== mutationGeneration) return;
       showError('Could not save the instruction', formatObjectiveError(error));
       setSaving(false);
     }
   };
 
   const setObjectiveStatus = async (objective: PatrolObjective, status: 'active' | 'paused') => {
-    if (!canManageObjectives()) return;
+    if (!canManageObjectives() || isMutating(objective.id)) return;
+    const generation = mutationGeneration;
     setConfirmingDeleteId('');
-    setMutatingId(objective.id);
+    setMutating(objective.id, true);
     try {
       await updatePatrolObjective(objective.id, { revision: objective.revision, status });
+      if (disposed || generation !== mutationGeneration) return;
       await loadObjectives(true);
     } catch (error) {
+      if (disposed || generation !== mutationGeneration) return;
       showError('Could not update the instruction', formatObjectiveError(error));
     } finally {
-      setMutatingId('');
+      if (!disposed && generation === mutationGeneration) setMutating(objective.id, false);
     }
   };
 
@@ -280,19 +315,22 @@ export const PatrolObjectivesPanel: Component = () => {
   };
 
   const removeObjective = async (objective: PatrolObjective) => {
-    if (!canManageObjectives()) return;
-    setMutatingId(objective.id);
+    if (!canManageObjectives() || isMutating(objective.id)) return;
+    const generation = mutationGeneration;
+    setMutating(objective.id, true);
     try {
       await deletePatrolObjective(objective.id, objective.revision);
+      if (disposed || generation !== mutationGeneration) return;
       setConfirmingDeleteId('');
       // A refresh that began before the delete would bring it back.
       latestRequest += 1;
       setState('objectives', (current) => current.filter((item) => item.id !== objective.id));
       showSuccess('Instruction deleted');
     } catch (error) {
+      if (disposed || generation !== mutationGeneration) return;
       showError('Could not delete the instruction', formatObjectiveError(error));
     } finally {
-      setMutatingId('');
+      if (!disposed && generation === mutationGeneration) setMutating(objective.id, false);
     }
   };
 
@@ -452,7 +490,7 @@ export const PatrolObjectivesPanel: Component = () => {
                                       variant="ghost"
                                       size="sm"
                                       class="min-h-11 sm:min-h-0"
-                                      disabled={mutatingId() === objective.id}
+                                      disabled={isMutating(objective.id)}
                                       onClick={() =>
                                         void setObjectiveStatus(
                                           objective,
@@ -471,6 +509,7 @@ export const PatrolObjectivesPanel: Component = () => {
                                       variant="ghost"
                                       size="sm"
                                       class="min-h-11 sm:min-h-0"
+                                      disabled={isMutating(objective.id)}
                                       onClick={(event) => openEdit(objective, event.currentTarget)}
                                     >
                                       <PencilIcon class="mr-2 h-4 w-4" aria-hidden="true" />
@@ -480,7 +519,7 @@ export const PatrolObjectivesPanel: Component = () => {
                                       variant="ghost"
                                       size="sm"
                                       class="min-h-11 sm:min-h-0"
-                                      disabled={mutatingId() === objective.id}
+                                      disabled={isMutating(objective.id)}
                                       data-delete-instruction
                                       onClick={() => setConfirmingDeleteId(objective.id)}
                                     >
@@ -501,8 +540,8 @@ export const PatrolObjectivesPanel: Component = () => {
                                   variant="danger"
                                   size="sm"
                                   class="min-h-11 sm:min-h-0"
-                                  disabled={mutatingId() === objective.id}
-                                  isLoading={mutatingId() === objective.id}
+                                  disabled={isMutating(objective.id)}
+                                  isLoading={isMutating(objective.id)}
                                   onClick={() => void removeObjective(objective)}
                                 >
                                   Confirm delete
@@ -513,7 +552,7 @@ export const PatrolObjectivesPanel: Component = () => {
                                   variant="ghost"
                                   size="sm"
                                   class="min-h-11 sm:min-h-0"
-                                  disabled={mutatingId() === objective.id}
+                                  disabled={isMutating(objective.id)}
                                   onClick={(event) => cancelDelete(event.currentTarget)}
                                 >
                                   Cancel
@@ -558,63 +597,66 @@ export const PatrolObjectivesPanel: Component = () => {
               variant="ghost"
               size="icon"
               aria-label="Close instruction dialog"
+              disabled={saving()}
               onClick={closeDialog}
             >
               <XIcon class="h-5 w-5" aria-hidden="true" />
             </Button>
           </header>
-          <div class="space-y-5 overflow-y-auto px-5 py-4">
-            <FormTextarea
-              label="What should Patrol look after?"
-              autofocus
-              rows="3"
-              maxlength="2048"
-              density="compact"
-              fieldBaseClass="block"
-              textareaClass="mt-2"
-              value={brief()}
-              onInput={(event) => setBrief(event.currentTarget.value)}
-              placeholder="Tell me if it stops"
-            />
-            <FormTextarea
-              label="Useful context (optional)"
-              rows="2"
-              maxlength="4096"
-              density="compact"
-              fieldBaseClass="block"
-              textareaClass="mt-2"
-              value={context()}
-              onInput={(event) => setContext(event.currentTarget.value)}
-              help="Adding context requires an AI model."
-            />
-            <div class="rounded-lg border border-border">
-              <button
-                type="button"
-                class="flex min-h-11 w-full items-center justify-between gap-3 rounded-lg px-4 py-3 text-left text-sm font-medium text-base-content focus:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500"
-                aria-expanded={scopeOpen()}
-                aria-controls={scopePanelId}
-                onClick={() => setScopeOpen((value) => !value)}
-              >
-                <span>Where</span>
-                <span class="text-xs font-normal text-muted">
-                  {selectedResources().length === 0
-                    ? 'Everything'
-                    : `${selectedResources().length} selected`}
-                </span>
-              </button>
-              <Show when={scopeOpen()}>
-                <div id={scopePanelId} class="border-t border-border p-4">
-                  <Show when={selectedResources().length === 0}>
-                    <p class="mb-2 text-xs text-muted">No selection means everything.</p>
-                  </Show>
-                  <ResourcePicker
-                    maxSelection={64}
-                    selected={selectedResources}
-                    onSelectionChange={setSelectedResources}
-                  />
-                </div>
-              </Show>
-            </div>
+          <div class="overflow-y-auto px-5 py-4">
+            <fieldset disabled={saving()} class="m-0 min-w-0 space-y-5 border-0 p-0">
+              <FormTextarea
+                label="What should Patrol look after?"
+                autofocus
+                rows="3"
+                maxlength="2048"
+                density="compact"
+                fieldBaseClass="block"
+                textareaClass="mt-2"
+                value={brief()}
+                onInput={(event) => setBrief(event.currentTarget.value)}
+                placeholder="Tell me if it stops"
+              />
+              <FormTextarea
+                label="Useful context (optional)"
+                rows="2"
+                maxlength="4096"
+                density="compact"
+                fieldBaseClass="block"
+                textareaClass="mt-2"
+                value={context()}
+                onInput={(event) => setContext(event.currentTarget.value)}
+                help="Adding context requires an AI model."
+              />
+              <div class="rounded-lg border border-border">
+                <button
+                  type="button"
+                  class="flex min-h-11 w-full items-center justify-between gap-3 rounded-lg px-4 py-3 text-left text-sm font-medium text-base-content focus:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500"
+                  aria-expanded={scopeOpen()}
+                  aria-controls={scopePanelId}
+                  onClick={() => setScopeOpen((value) => !value)}
+                >
+                  <span>Where</span>
+                  <span class="text-xs font-normal text-muted">
+                    {selectedResources().length === 0
+                      ? 'Everything'
+                      : `${selectedResources().length} selected`}
+                  </span>
+                </button>
+                <Show when={scopeOpen()}>
+                  <div id={scopePanelId} class="border-t border-border p-4">
+                    <Show when={selectedResources().length === 0}>
+                      <p class="mb-2 text-xs text-muted">No selection means everything.</p>
+                    </Show>
+                    <ResourcePicker
+                      maxSelection={64}
+                      selected={selectedResources}
+                      onSelectionChange={setSelectedResources}
+                    />
+                  </div>
+                </Show>
+              </div>
+            </fieldset>
           </div>
           <footer class="flex gap-2 border-t border-border px-5 py-3 max-sm:[&>button]:flex-1 sm:justify-end sm:py-4">
             <Button onClick={closeDialog} disabled={saving()}>

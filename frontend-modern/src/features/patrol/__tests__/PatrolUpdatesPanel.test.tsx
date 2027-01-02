@@ -34,6 +34,7 @@ vi.mock('@/stores/sessionSettingsCapabilities', async (original) => ({
 }));
 
 import { PATROL_UPDATES_REFRESH_MS } from '../PatrolUpdateFields';
+import { eventBus } from '@/stores/events';
 import { PatrolUpdatesPanel } from '../PatrolUpdatesPanel';
 
 const subject = (
@@ -799,5 +800,82 @@ describe('PatrolUpdatesPanel', () => {
     access.canAct = false;
     await show([subject('a', 'agent', {}, plan()), subject('b', 'agent')]);
     expect(screen.queryByRole('button', { name: /^(?!Help)/ })).toBeNull();
+  });
+
+  it('clears org-A update schedules and open drafts on org switch and ignores late reads', async () => {
+    let resolveStale!: (value: {
+      subjects: PatrolUpdateSubject[];
+      stopped: boolean;
+      untilRestart: boolean;
+    }) => void;
+    api.getPatrolUpdateSubjects
+      .mockResolvedValueOnce({
+        subjects: [subject('org-a-vm', 'vm', {}, plan())],
+        stopped: true,
+        untilRestart: false,
+      })
+      .mockReturnValueOnce(new Promise((resolve) => (resolveStale = resolve)))
+      .mockResolvedValueOnce({
+        subjects: [subject('org-b-vm', 'vm', {}, plan())],
+        stopped: false,
+        untilRestart: false,
+      });
+
+    window.history.replaceState(null, '', '/patrol/protection');
+    render(() => (
+      <Router>
+        <Route path="*" component={PatrolUpdatesPanel} />
+      </Router>
+    ));
+    expect(await screen.findByText('org-a-vm')).toBeInTheDocument();
+    expect(screen.getByText(/All changes are stopped/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Change / }));
+    expect(screen.getByRole('form', { name: 'Keep these updated' })).toBeInTheDocument();
+
+    // Start a late org-A read via Turn on update checks or direct switch
+    eventBus.emit('org_switched', 'org-b');
+    expect(screen.queryByRole('form', { name: 'Keep these updated' })).toBeNull();
+    expect(screen.queryByText('org-a-vm')).toBeNull();
+    expect(screen.queryByText(/All changes are stopped/)).toBeNull();
+
+    // Second org switch before the pending read resolves ensures stale reads are dropped.
+    eventBus.emit('org_switched', 'org-c');
+    expect(await screen.findByText('org-b-vm')).toBeInTheDocument();
+
+    resolveStale({
+      subjects: [subject('org-a-leaked', 'vm', {}, plan())],
+      stopped: true,
+      untilRestart: false,
+    });
+    await Promise.resolve();
+    expect(screen.queryByText('org-a-leaked')).toBeNull();
+    expect(screen.getByText('org-b-vm')).toBeInTheDocument();
+  });
+
+  it('disables competing actions and Picker inputs while a save is in progress', async () => {
+    let resolveSave!: () => void;
+    api.savePatrolUpdates.mockReturnValueOnce(
+      new Promise<void>((resolve) => (resolveSave = resolve)),
+    );
+    await show([subject('pihole', 'system-container'), subject('plex', 'system-container')]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose what to keep updated' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'pihole' }));
+    const submit = screen.getByRole('button', { name: 'Keep 1 thing updated' });
+    fireEvent.click(submit);
+
+    expect(screen.getByRole('checkbox', { name: 'pihole' })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: 'plex' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+    // Re-submitting the form while saving must not fire a duplicate save call.
+    fireEvent.submit(screen.getByRole('form', { name: 'Keep these updated' }));
+    expect(api.savePatrolUpdates).toHaveBeenCalledTimes(1);
+
+    resolveSave();
+    await waitFor(() =>
+      expect(screen.queryByRole('form', { name: 'Keep these updated' })).toBeNull(),
+    );
   });
 });

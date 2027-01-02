@@ -7,6 +7,7 @@ import {
   type PatrolRounds,
 } from '@/api/patrol';
 import { apiErrorStatus } from '@/api/responseUtils';
+import { eventBus } from './events';
 import { patrolIsOffered } from './patrolAvailability';
 
 const REFRESH_MS = 60_000;
@@ -65,6 +66,16 @@ const refreshIfVisible = () => {
   if (document.visibilityState === 'visible') void refresh();
 };
 
+function clear(): void {
+  latestRequest += 1;
+  setState({ rounds: null, unavailable: false });
+}
+
+eventBus.on('org_switched', () => {
+  clear();
+  if (users > 0) void refresh();
+});
+
 /**
  * What Patrol found on its last round of everything Pulse monitors. Everything
  * on screen that shows it shares one request.
@@ -84,10 +95,7 @@ export const patrolRoundsStore = {
     apply(request, await changePatrolRounds(change));
   },
   /** Forgets another organization's round. */
-  clear() {
-    latestRequest += 1;
-    setState({ rounds: null, unavailable: false });
-  },
+  clear,
 
   /** Keeps the store fresh until the calling component is removed. */
   use(): void {

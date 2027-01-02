@@ -3,6 +3,7 @@ import { Route, Router } from '@solidjs/router';
 import type { Component, JSX } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PatrolRoundCheck, PatrolRounds } from '@/api/patrol';
+import { eventBus } from '@/stores/events';
 
 const api = vi.hoisted(() => ({
   getPatrolRounds: vi.fn(),
@@ -1385,5 +1386,51 @@ describe('the shared round', () => {
     answer(round());
     await pending;
     expect(patrolRoundsStore.rounds()).toBeNull();
+  });
+
+  it('clears org-A PatrolLogPanel entries and drops late reads on org switch', async () => {
+    let resolveLate!: (value: unknown[]) => void;
+    api.getPatrolLog
+      .mockResolvedValueOnce([
+        {
+          at: '2026-12-23T10:00:00Z',
+          kind: 'problem',
+          resource_id: 'org-a-box',
+          name: 'Org A Box',
+          summary: 'Org A issue.',
+        },
+      ])
+      .mockReturnValueOnce(new Promise((resolve) => (resolveLate = resolve)))
+      .mockResolvedValueOnce([
+        {
+          at: '2026-12-23T10:05:00Z',
+          kind: 'cleared',
+          resource_id: 'org-b-box',
+          name: 'Org B Box',
+          summary: 'Org B recovered.',
+        },
+      ]);
+
+    await show(PatrolLogPanel);
+    expect(await screen.findByText('Org A Box')).toBeInTheDocument();
+
+    eventBus.emit('org_switched', 'org-b');
+    expect(screen.queryByText('Org A Box')).toBeNull();
+    // Second switch supersedes the pending read from org-b.
+    eventBus.emit('org_switched', 'org-c');
+    expect(await screen.findByText('Org B Box')).toBeInTheDocument();
+
+    resolveLate([
+      {
+        at: '2026-12-23T09:59:00Z',
+        kind: 'problem',
+        resource_id: 'org-a-stale',
+        name: 'Org A Stale',
+        summary: 'Stale leak.',
+      },
+    ]);
+    await Promise.resolve();
+    expect(screen.queryByText('Org A Stale')).toBeNull();
+    expect(screen.getByText('Org B Box')).toBeInTheDocument();
   });
 });
