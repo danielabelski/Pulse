@@ -1928,6 +1928,9 @@ just like other VM/container read errors; they are not successful empty replies.
 Any partial result returned with an error is discarded. Other guests in the
 same cycle still accept fresh or empty listings normally, and another instance's
 inventory is untouched. A later successful empty reply still establishes removal.
+After a restart there may be no accepted listing to retain. The poller then names
+the unread guests to the alert check, so their open snapshot alerts stay until a
+listing succeeds (`TestSnapshotAlertSurvivesFailedFirstListingAfterRestart`).
 
 A guest that left the inventory keeps its rows too, because it may only be
 unread. Each poll asks its last node for its snapshots, and only the node's
