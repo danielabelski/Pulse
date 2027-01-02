@@ -42,6 +42,7 @@ type Manager struct {
 	activeRecoveryMirrorBoundary eventlog.JournalBoundary
 	mu                           sync.RWMutex
 	saveMu                       sync.Mutex
+	configEditMu                 sync.Mutex
 	recoveryMirrorMu             sync.Mutex
 	activeRecoveryDirSyncMu      sync.Mutex
 	activeRecoveryDirDirtyGen    uint64
@@ -82,6 +83,7 @@ type Manager struct {
 	operatorIntentResolver OperatorIntentContextResolver
 	backupIntentResolver   BackupIntentContextResolver
 	resourceIntentResolver ResourceIntentIdentityResolver
+	resourceIntentAwaited  bool // Start-up: the resolver is not installed yet, so overrides stored under registry IDs cannot be matched
 	metricWindowProvider   MetricWindowProvider
 	nodeDisksUnpolled      func(nodeID string) bool
 	// Offline confirmation tracking

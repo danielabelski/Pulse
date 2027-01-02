@@ -33,6 +33,11 @@ const defaultHTTPTimeout = 30 * time.Second
 
 const maxResponseBodyBytes int64 = 4 * 1024 * 1024
 
+// maxListResponseBodyBytes bounds the legacy REST dataset and snapshot lists.
+// They are read whole and carry every ZFS property of every entry, so
+// a few thousand entries pass the ordinary limit. It matches the JSON-RPC limit.
+const maxListResponseBodyBytes = maxRPCWebSocketMessageBytes
+
 // maxRPCWebSocketMessageBytes bounds a single TrueNAS JSON-RPC WebSocket frame
 // so a compromised or misbehaving appliance cannot exhaust process memory with
 // one oversized message while leaving room for large snapshot or dataset lists.
@@ -102,6 +107,7 @@ type Client struct {
 	rpc       *trueNASRPCClient
 	mode      TransportMode
 	reconnect int
+	signIns   rpcSignInGate
 	// Guarded by rpcMu.
 	diskTemperatureGraphs diskTemperatureGraphs
 
@@ -250,6 +256,9 @@ func (c *Client) GetSystemInfo(ctx context.Context) (*SystemInfo, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(response.Hostname) == "" && strings.TrimSpace(response.Version) == "" {
+		return nil, fmt.Errorf("truenas returned no system information")
 	}
 	c.updateTransportStatus(func(status *TransportStatus) {
 		status.ApplianceVersion = strings.TrimSpace(response.Version)
@@ -658,6 +667,9 @@ func (c *Client) getPoolsRPC(ctx context.Context) ([]Pool, error) {
 	if err := c.queryRPC(ctx, "pool.query", &response); err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errNoList("pool")
+	}
 
 	pools := make([]Pool, 0, len(response))
 	for _, item := range response {
@@ -1051,6 +1063,9 @@ func (c *Client) getPoolsREST(ctx context.Context) ([]Pool, error) {
 	if err := c.getJSON(ctx, http.MethodGet, "/pool", &response); err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errNoList("pool")
+	}
 
 	pools := make([]Pool, 0, len(response))
 	for _, item := range response {
@@ -1108,6 +1123,9 @@ func (c *Client) getDatasetsRPC(ctx context.Context) ([]Dataset, error) {
 	if err := c.queryRPC(ctx, "pool.dataset.query", &response); err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errNoList("dataset")
+	}
 
 	datasets := make([]Dataset, 0, len(response))
 	for _, item := range response {
@@ -1149,6 +1167,9 @@ func (c *Client) getDatasetsREST(ctx context.Context) ([]Dataset, error) {
 	var response []datasetResponse
 	if err := c.getJSON(ctx, http.MethodGet, "/pool/dataset", &response); err != nil {
 		return nil, err
+	}
+	if response == nil {
+		return nil, errNoList("dataset")
 	}
 
 	datasets := make([]Dataset, 0, len(response))
@@ -1219,6 +1240,9 @@ func (c *Client) getDisksRPC(ctx context.Context) ([]Disk, error) {
 	}}, &response); err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errNoList("disk")
+	}
 	return c.disksFromMaps(ctx, response)
 }
 
@@ -1226,6 +1250,9 @@ func (c *Client) getDisksREST(ctx context.Context) ([]Disk, error) {
 	var response []diskResponse
 	if err := c.getJSON(ctx, http.MethodGet, "/disk", &response); err != nil {
 		return nil, err
+	}
+	if response == nil {
+		return nil, errNoList("disk")
 	}
 	if len(response) == 0 {
 		return nil, nil
@@ -1575,6 +1602,9 @@ func (c *Client) getAlertsRPC(ctx context.Context) ([]Alert, error) {
 	if err := c.callRPC(ctx, "alert.list", []any{}, &response); err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errNoList("alert")
+	}
 
 	alerts := make([]Alert, 0, len(response))
 	for _, item := range response {
@@ -1614,6 +1644,9 @@ func (c *Client) getAlertsREST(ctx context.Context) ([]Alert, error) {
 	if err := c.getJSON(ctx, http.MethodGet, "/alert/list", &response); err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errNoList("alert")
+	}
 
 	alerts := make([]Alert, 0, len(response))
 	for _, item := range response {
@@ -1625,6 +1658,12 @@ func (c *Client) getAlertsREST(ctx context.Context) ([]Alert, error) {
 		ms, err := parseInt64FromAny(item.Datetime.Date)
 		if err != nil {
 			return nil, fmt.Errorf("parse alert %q datetime: %w", id, err)
+		}
+
+		// A time that JSON cannot carry would fail the whole resource list.
+		var datetime time.Time
+		if at := encodableTimePtr(time.UnixMilli(ms)); at != nil {
+			datetime = *at
 		}
 
 		// Legacy alert args may be any JSON value. Only objects provide typed
@@ -1644,7 +1683,7 @@ func (c *Client) getAlertsREST(ctx context.Context) ([]Alert, error) {
 			SMARTAvailableSpare:         availableSpare,
 			SMARTAvailableSpareReported: availableReported,
 			Dismissed:                   item.Dismissed,
-			Datetime:                    time.UnixMilli(ms).UTC(),
+			Datetime:                    datetime,
 		})
 	}
 
@@ -1712,6 +1751,9 @@ func (c *Client) getServicesRPC(ctx context.Context) ([]Service, error) {
 	}}, &response); err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errNoList("service")
+	}
 	return parseServices(response), nil
 }
 
@@ -1719,6 +1761,9 @@ func (c *Client) getServicesREST(ctx context.Context) ([]Service, error) {
 	var response []map[string]any
 	if err := c.getJSON(ctx, http.MethodGet, "/service", &response); err != nil {
 		return nil, err
+	}
+	if response == nil {
+		return nil, errNoList("service")
 	}
 	return parseServices(response), nil
 }
@@ -2138,6 +2183,13 @@ func parseReplicationTasks(response []map[string]any) []ReplicationTask {
 	}
 
 	return tasks
+}
+
+// errNoList rejects a successful reply that holds no list, such as null. An
+// empty list is "[]"; taking anything else for one would remove everything of
+// that kind from Pulse, and clear its alerts, until the next good poll.
+func errNoList(kind string) error {
+	return fmt.Errorf("truenas returned no %s list", kind)
 }
 
 // FetchSnapshot collects a complete fixture-compatible snapshot.
@@ -3657,8 +3709,8 @@ func parseReportingDiskTemperatures(responses []trueNASReportingGetDataResponse)
 			continue
 		}
 
-		value, ok := extractSingleReportingFloatValue(response)
-		if !ok || value <= 0 {
+		value, ok := extractReportingDiskTemperature(response)
+		if !ok {
 			continue
 		}
 		temperatures[identifier] = int(math.Round(value))
@@ -3892,6 +3944,14 @@ func firstNonNilMapValue(record map[string]any, keys ...string) any {
 }
 
 func parseReportingTimestampAny(raw any) (time.Time, bool) {
+	timestamp, ok := decodeReportingTimestampAny(raw)
+	if !ok || encodableTimePtr(timestamp) == nil {
+		return time.Time{}, false
+	}
+	return timestamp, true
+}
+
+func decodeReportingTimestampAny(raw any) (time.Time, bool) {
 	switch typed := raw.(type) {
 	case time.Time:
 		if typed.IsZero() {
@@ -4006,31 +4066,31 @@ func extractReportingLegendFloatValues(raw any, legends []string) map[string]flo
 	return values
 }
 
-func extractSingleReportingFloatValue(response trueNASReportingGetDataResponse) (float64, bool) {
-	values := extractReportingLegendFloatValues(response.Aggregations.Mean, response.Legend)
-	if len(values) == 0 && len(response.Data) > 0 {
-		values = extractReportingLegendFloatValues(response.Data[len(response.Data)-1], response.Legend)
-	}
+// extractReportingDiskTemperature returns the window's mean, or the last row's
+// reading when the mean holds none. Values outside the range the REST reading
+// accepts are skipped, and rows are never searched for a stray number, because
+// the first one is their time.
+func extractReportingDiskTemperature(response trueNASReportingGetDataResponse) (float64, bool) {
+	plausible := func(value float64) bool { return value > 0 && value < 150 }
 
-	for _, legend := range response.Legend {
-		value, ok := values[legend]
-		if ok && value > 0 {
-			return value, true
+	mean := extractReportingLegendFloatValues(response.Aggregations.Mean, response.Legend)
+	if column := reportingTimeColumn(response.Legend); column >= 0 {
+		delete(mean, response.Legend[column])
+	}
+	var last map[string]float64
+	if len(response.Data) > 0 {
+		_, last, _ = reportingRow(response, len(response.Data)-1)
+	}
+	for _, values := range []map[string]float64{mean, last} {
+		for _, legend := range response.Legend {
+			if value, ok := values[legend]; ok && plausible(value) {
+				return value, true
+			}
 		}
 	}
-	for _, value := range values {
-		if value > 0 {
-			return value, true
-		}
-	}
 
-	for _, raw := range []any{response.Aggregations.Mean, response.Data} {
-		if value, ok := extractFirstReportingFloatValue(raw); ok && value > 0 {
-			return value, true
-		}
-	}
-
-	return 0, false
+	value, ok := extractFirstReportingFloatValue(response.Aggregations.Mean)
+	return value, ok && plausible(value)
 }
 
 func extractFirstReportingFloatValue(raw any) (float64, bool) {
@@ -4803,7 +4863,11 @@ func (c *Client) requestJSON(ctx context.Context, method string, path string, bo
 		}
 	}
 
-	return decodeJSONResponseWithLimit(response.Body, method, path, destination)
+	limit := maxResponseBodyBytes
+	if path == "/pool/dataset" || path == "/zfs/snapshot" {
+		limit = maxListResponseBodyBytes
+	}
+	return decodeJSONResponseWithLimit(response.Body, limit, method, path, destination)
 }
 
 func (c *Client) newRequestWithBody(ctx context.Context, method string, path string, body io.Reader) (*http.Request, error) {
@@ -4943,13 +5007,13 @@ func splitHostPort(rawHost string) (string, string, error) {
 	return "", "", fmt.Errorf("invalid truenas host %q: %w", rawHost, err)
 }
 
-func decodeJSONResponseWithLimit(body io.Reader, method string, path string, destination any) error {
-	responseBody, err := io.ReadAll(io.LimitReader(body, maxResponseBodyBytes+1))
+func decodeJSONResponseWithLimit(body io.Reader, limit int64, method string, path string, destination any) error {
+	responseBody, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
 		return fmt.Errorf("read truenas response for %s %s: %w", method, path, err)
 	}
-	if int64(len(responseBody)) > maxResponseBodyBytes {
-		return fmt.Errorf("decode truenas response for %s %s: response body exceeds %d bytes", method, path, maxResponseBodyBytes)
+	if int64(len(responseBody)) > limit {
+		return fmt.Errorf("decode truenas response for %s %s: response body exceeds %d bytes", method, path, limit)
 	}
 
 	decoder := json.NewDecoder(bytes.NewReader(responseBody))

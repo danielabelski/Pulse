@@ -271,6 +271,12 @@ func advanceHostReportOrder(
 		// when they arrive in the reconnect burst; after a normal report
 		// interval, accept a clock epoch reset so a corrected host clock cannot
 		// freeze telemetry indefinitely.
+		// A receipt well before the last one means that the clock of this server
+		// was set back. Measure from this report then, not from a time that the
+		// clock may not reach for hours.
+		if receivedAt.Sub(order.LastReceivedAt) < -legacyHostReportReorderWindow(intervalSeconds) {
+			order.LastReceivedAt = time.Time{}
+		}
 		if !order.ObservedAt.IsZero() &&
 			authoredAt.Before(order.ObservedAt) &&
 			!order.LastReceivedAt.IsZero() &&
@@ -288,6 +294,15 @@ func advanceHostReportOrder(
 		order.LastReceivedAt = receivedAt.UTC()
 	}
 	return order, accepted
+}
+
+// retiredReportStreamLive reports whether a refused report proves that the
+// process of a retired stream still runs: it was authored after the report that
+// replaced it. Two machines then share the record. A late delivery from an
+// agent that has since restarted was authored before.
+func retiredReportStreamLive(order hostReportOrder, sequenceID string, authoredAt time.Time) bool {
+	streamID, _, sequenced := agentshost.ParseReportSequenceID(sequenceID)
+	return sequenced && containsHostReportStream(order.RetiredStreamIDs, streamID) && authoredAt.After(order.ObservedAt)
 }
 
 // agentAuthoredCounterClock names the reporting machine's own clock, on which
@@ -869,14 +884,8 @@ func (m *Monitor) removeHostAgentLockedWithCredential(hostID, requiredTokenID st
 	tokenID := strings.TrimSpace(host.TokenID)
 	hostname := strings.TrimSpace(host.Hostname)
 	tokenStillUsed := m.hostAgentTokenUsedOutsideRemoval(tokenID, hostID, host, tombstone)
-	// A clone, or a renamed machine's current record, that has not reported
-	// since a restart is known only from its continuity entry, and revoking the
-	// token it shares with this record would lock it out.
-	for _, other := range otherHostAgents {
-		if tokenID != "" && other.TokenID == tokenID && other.LastSeen.After(m.hostContinuitySince(removedAt)) &&
-			hostAgentIdentifiersMatch(other.MachineID, tombstone.MachineID) {
-			tokenStillUsed = true
-		}
+	if m.agentTokenUsedByEnrolledHost(tokenID, hostID) {
+		tokenStillUsed = true
 	}
 	// High #1, #3 & Medium #1: For collector self-uninstall:
 	// 1) Require positive TokenHash proof + live owner/scope/org verification BEFORE
@@ -2446,42 +2455,64 @@ func (m *Monitor) establishedForkID(hosts []models.Host, baseID, tokenID, machin
 // MatchHostConfigContinuity resolves a host identity for agent config fetches
 // from the persisted continuity store. Live state loses agent-reported hosts
 // across monitor reloads and restarts until the next report lands, and config
-// fetches in that window 404ed with a valid token (#1570). Mirrors the live
-// resolution semantics: a report-scoped token resolves by its binding, a
-// manage-scoped (or absent) token resolves by host ID.
+// fetches in that window 404ed with a valid token (#1570). A non-empty tokenID
+// restricts the match to hosts bound to that token. Hosts sharing a token can
+// also share a reported identifier, so an alias must then name a single host.
 func (m *Monitor) MatchHostConfigContinuity(agentID, tokenID string) (models.Host, bool) {
 	if m == nil || m.hostContinuityStore == nil {
 		return models.Host{}, false
 	}
 	agentID = strings.TrimSpace(agentID)
 	tokenID = strings.TrimSpace(tokenID)
+	if agentID == "" {
+		return models.Host{}, false
+	}
 
-	// RecentEntries is sorted newest-first, so the first match wins.
+	var matches []config.HostContinuityEntry
 	for _, entry := range m.hostContinuityStore.RecentEntries(m.hostContinuitySince(time.Now().UTC())) {
 		if tokenID != "" {
 			if strings.TrimSpace(entry.TokenID) != tokenID {
 				continue
 			}
-		} else if agentID == "" ||
-			(!hostAgentIdentifiersMatch(entry.HostID, agentID) &&
-				!hostAgentIdentifiersMatch(entry.ReportHostID, agentID) &&
-				!hostAgentIdentifiersMatch(entry.AgentReportedID, agentID) &&
-				!hostAgentIdentifiersMatch(entry.MachineID, agentID)) {
+			if strings.TrimSpace(entry.HostID) == agentID {
+				return hostFromContinuityEntry(entry), true
+			}
+		}
+		if !hostAgentIdentifiersMatch(entry.HostID, agentID) &&
+			!hostAgentIdentifiersMatch(entry.ReportHostID, agentID) &&
+			!hostAgentIdentifiersMatch(entry.AgentReportedID, agentID) &&
+			!hostAgentIdentifiersMatch(entry.MachineID, agentID) {
 			continue
 		}
-		return models.Host{
-			ID:          entry.HostID,
-			Hostname:    entry.Hostname,
-			DisplayName: entry.DisplayName,
-			MachineID:   entry.MachineID,
-			TokenID:     entry.TokenID,
-			TokenHash:   strings.TrimSpace(entry.TokenHash),
-			Platform:    entry.Platform,
-			IsLegacy:    entry.IsLegacy,
-		}, true
+		if tokenID == "" {
+			// RecentEntries is sorted newest-first, so the first match wins.
+			return hostFromContinuityEntry(entry), true
+		}
+		matches = append(matches, entry)
 	}
+	if len(matches) != 1 {
+		return models.Host{}, false
+	}
+	return hostFromContinuityEntry(matches[0]), true
+}
 
-	return models.Host{}, false
+// SoleHostConfigContinuity returns the persisted host bound to tokenID when
+// the token is bound to exactly one.
+func (m *Monitor) SoleHostConfigContinuity(tokenID string) (models.Host, bool) {
+	tokenID = strings.TrimSpace(tokenID)
+	if m == nil || m.hostContinuityStore == nil || tokenID == "" {
+		return models.Host{}, false
+	}
+	var matches []config.HostContinuityEntry
+	for _, entry := range m.hostContinuityStore.RecentEntries(m.hostContinuitySince(time.Now().UTC())) {
+		if strings.TrimSpace(entry.TokenID) == tokenID {
+			matches = append(matches, entry)
+		}
+	}
+	if len(matches) != 1 {
+		return models.Host{}, false
+	}
+	return hostFromContinuityEntry(matches[0]), true
 }
 
 // persistedNodeLinkTarget is the node a report persists as the agent's link.
@@ -2618,6 +2649,14 @@ func (m *Monitor) applyRejectedHostReportLiveness(
 		}
 		// A rejected report does not hydrate live telemetry after a restart.
 		// Leave the saved enrollment in its bounded first-report projection.
+	}
+	// A clone refused here never reaches the conflict check an accepted report
+	// gets, and would go unmonitored with no warning.
+	if exists && retiredReportStreamLive(order, report.SequenceID, report.Timestamp) {
+		if conflict := m.trackHostAgentIdentity(hostID, report.Host.Hostname, report.Host.ReportIP, receivedAt); conflict != nil {
+			host.IdentityConflict = conflict
+			m.state.SetHostIdentityConflict(hostID, conflict)
+		}
 	}
 
 	// An authenticated arrival proves the transport is reachable, but a report
@@ -3379,13 +3418,19 @@ func (m *Monitor) applyDockerReport(report agentsdocker.Report, tokenRecord *con
 	if handover != nil || (!hasPrevious && m.dockerReportStreamRetired(identifier, report)) {
 		m.forgetDockerReportStreams(identifier)
 	}
-	if _, accepted := m.reserveDockerReportOrder(identifier, report, tokenRecord, receivedAt); !accepted {
+	if order, accepted := m.reserveDockerReportOrder(identifier, report, tokenRecord, receivedAt); !accepted {
 		if rollbackTokenBinding != nil {
 			rollbackTokenBinding()
 		}
 		existing, _ := m.GetDockerHost(identifier)
 		if existing.ID != "" {
 			m.state.SetConnectionHealth(dockerConnectionPrefix+existing.ID, true)
+			if retiredReportStreamLive(order, report.SequenceID, report.Timestamp) {
+				if conflict := m.trackDockerHostIdentity(identifier, hostname, strings.TrimSpace(report.Host.MachineID), receivedAt); conflict != nil {
+					existing.IdentityConflict = conflict
+					m.state.SetDockerHostIdentityConflict(existing.ID, conflict)
+				}
+			}
 		}
 		m.refreshUnifiedResourceStoreAfterAgentReport()
 		log.Debug().
@@ -3501,6 +3546,7 @@ func (m *Monitor) applyDockerReport(report agentsdocker.Report, tokenRecord *con
 			FinishedAt:         payload.FinishedAt,
 			NetworkRXBytes:     payload.NetworkRXBytes,
 			NetworkTXBytes:     payload.NetworkTXBytes,
+			Podman:             dockerPodmanFromReport(payload.Podman),
 		}
 		if featurerelease.DockerNetworkReporter(report.Agent.Version) && !payload.ComposeSourceRegistered && payload.ComposeUpdate == nil && runtime == "docker" {
 			switch payload.NetworkUpdateBlock {
@@ -3880,6 +3926,10 @@ func (m *Monitor) applyDockerReport(report agentsdocker.Report, tokenRecord *con
 			Str("dockerHost", host.Hostname).
 			Str("sequenceId", report.SequenceID).
 			Msg("Docker helper status processed without refreshing inventory-derived alerts or metrics")
+		if m.alertManager != nil {
+			// Nobody can see the containers, so nothing about them may close.
+			m.alertManager.HandleDockerHostAwaited(host)
+		}
 		m.refreshUnifiedResourceStoreAfterAgentReport()
 		return host, nil
 	}
@@ -3922,7 +3972,7 @@ func (m *Monitor) applyDockerReport(report agentsdocker.Report, tokenRecord *con
 		// the host's own report, so a series keyed by it alone would also
 		// take the points of any other host that reports the same ID.
 		for i, container := range containers {
-			if container.ID == "" || !containerFollowed[i] {
+			if container.ID == "" || !containerFollowed[i] || !unifiedresources.DockerContainerUsageReported(host) {
 				continue
 			}
 			metricID := unifiedresources.DockerContainerMetricID(host.ID, container.ID)
@@ -4455,7 +4505,7 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 		baseIdentifier = strings.TrimSpace(persisted.HostID)
 	}
 
-	existingHostModels := m.state.GetHosts()
+	existingHosts := m.state.AppendHostIdentities(nil)
 
 	reportMachineID := strings.TrimSpace(report.Host.MachineID)
 	identifier := baseIdentifier
@@ -4469,7 +4519,7 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 			m.hostTokenBindings = make(map[string]string)
 		}
 		boundID := lookupHostTokenBinding(m.hostTokenBindings, tokenID, hostname, reportMachineID)
-		if boundID != "" && hostTokenBindingMachineConflict(existingHostModels, boundID, reportMachineID) {
+		if boundID != "" && hostTokenBindingMachineConflict(existingHosts, boundID, reportMachineID) {
 			// The binding resolves to a record that provably belongs to a
 			// different machine: a second standalone site reusing the same
 			// short hostname and shared install token (#1753). Fall through to
@@ -4494,7 +4544,7 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 			// workload modules still report under (#1667). A clone seen
 			// reporting beside that record keeps its own ID when the other
 			// machine is switched off.
-			if stale, ok := m.renamedHostRecord(existingHostModels, boundID, baseIdentifier, tokenID, reportMachineID, hostname, receivedAt); ok {
+			if stale, ok := m.renamedHostRecord(existingHosts, boundID, baseIdentifier, tokenID, reportMachineID, hostname, receivedAt); ok {
 				m.removeSupersededHostRecord(stale.ID, stale.ID, "Superseded stale pre-rename host record to heal forked identity")
 				m.removeSupersededHostRecord(boundID, stale.ID, "Retired forked host identity after rename heal")
 				m.mu.Lock()
@@ -4504,18 +4554,18 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 			}
 		} else {
 			bindingID := baseIdentifier
-			reusedStaleID := staleHostIdentityForReenrollment(report, tokenRecord, existingHostModels)
+			reusedStaleID := staleHostIdentityForReenrollment(report, tokenRecord, existingHosts)
 			if reusedStaleID != "" {
 				bindingID = reusedStaleID
 			}
 			heldLive := false
 			if reusedStaleID == "" {
-				if ownID, ok := m.establishedForkID(existingHostModels, bindingID, tokenID, reportMachineID, hostname); ok {
+				if ownID, ok := m.establishedForkID(existingHosts, bindingID, tokenID, reportMachineID, hostname); ok {
 					bindingID = ownID
 					heldLive = true
 				}
 			}
-			for _, candidate := range existingHostModels {
+			for _, candidate := range existingHosts {
 				if heldLive || strings.TrimSpace(candidate.ID) != bindingID {
 					continue
 				}
@@ -4530,7 +4580,7 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 				// A colliding record that stopped reporting under its old
 				// hostname is a rename, not a clone: supersede it and keep
 				// the base identity instead of forking (#1667).
-				if stale, ok := hostRenameHealSource(existingHostModels, bindingID, tokenID, strings.TrimSpace(report.Host.MachineID), hostname, receivedAt); ok &&
+				if stale, ok := hostRenameHealSource(existingHosts, bindingID, tokenID, strings.TrimSpace(report.Host.MachineID), hostname, receivedAt); ok &&
 					!m.removedCloneBlocks(tokenID, reportMachineID) {
 					m.removeSupersededHostRecord(stale.ID, bindingID, "Superseded stale pre-rename host record instead of forking identity")
 					break
@@ -4558,7 +4608,7 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 				m.hostTokenBindings = make(map[string]string)
 			}
 			existing := lookupHostTokenBinding(m.hostTokenBindings, tokenID, hostname, reportMachineID)
-			if existing != "" && hostTokenBindingMachineConflict(existingHostModels, existing, reportMachineID) {
+			if existing != "" && hostTokenBindingMachineConflict(existingHosts, existing, reportMachineID) {
 				existing = ""
 			}
 			if existing != "" {
@@ -4666,9 +4716,9 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 	defer unlockHostReport()
 
 	// Identity resolution happens before taking the per-host lock. Refresh the
-	// host models after waiting so comparisons use the latest accepted report,
-	// not the pre-wait snapshot.
-	existingHostModels = m.state.GetHosts()
+	// hosts after waiting so comparisons use the latest accepted report, not the
+	// pre-wait snapshot.
+	existingHosts = m.state.AppendHostIdentities(existingHosts[:0])
 
 	reportOrder, accepted := m.reserveHostReportOrder(identifier, report, receivedAt)
 	if !accepted {
@@ -4858,12 +4908,10 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 		}
 	}
 
+	previousHost, hasPreviousHost := m.hostByID(identifier)
 	var previousHostModel *models.Host
-	for i := range existingHostModels {
-		if existingHostModels[i].ID == identifier {
-			previousHostModel = &existingHostModels[i]
-			break
-		}
+	if hasPreviousHost {
+		previousHostModel = &previousHost
 	}
 	libvirtData := m.normalizeAgentLibvirtInventory(
 		report.Libvirt,
@@ -4874,7 +4922,6 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 	)
 	xcpngData := normalizeAgentXCPNGInventory(report.XCPNG, previousHostModel, observedAt)
 
-	previousHost, _ := m.hostByID(identifier)
 	agentUpdate := mergeAgentUpdateStatus(
 		cloneModelAgentUpdateStatus(previousHost.AgentUpdate),
 		convertAgentUpdateStatus(report.Agent.Update),
@@ -5096,37 +5143,54 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 	now := receivedAt
 	counterSampled := agentIOCounterSampleTime(report)
 
-	var totalRXBytes, totalTXBytes uint64
+	// Each interface has its own rate series. A cable, Wi-Fi or DHCP loss takes
+	// an interface or its counters out of some reports, and its whole count
+	// since boot must not enter as one interval's traffic when it returns.
+	netInRate, netOutRate := -1.0, -1.0
 	for _, nic := range host.NetworkInterfaces {
-		totalRXBytes += nic.RXBytes
-		totalTXBytes += nic.TXBytes
+		// A port whose traffic the agent counts on its bridge or bond, such as a
+		// container's veth, is listed without counters. Zero is no reading: when
+		// the port leaves the bridge its count since boot is reported again.
+		if nic.RXBytes == 0 && nic.TXBytes == 0 && (nic.LinkUp != nil || len(nic.Addresses) > 0) {
+			continue
+		}
+		_, _, _, in, out := m.rateTracker.calculateSampledRates(fmt.Sprintf("agent-nic:%s:%s", host.ID, nic.Name), IOMetrics{
+			NetworkIn:  int64(nic.RXBytes),
+			NetworkOut: int64(nic.TXBytes),
+			Timestamp:  now,
+		}, counterSampled)
+		if in >= 0 {
+			netInRate = max(netInRate, 0) + in
+		}
+		if out >= 0 {
+			netOutRate = max(netOutRate, 0) + out
+		}
 	}
-	hostRateKey := fmt.Sprintf("agent:%s", host.ID)
-	_, _, _, netInRate, netOutRate := m.rateTracker.calculateSampledRates(hostRateKey, IOMetrics{
-		NetworkIn:  int64(totalRXBytes),
-		NetworkOut: int64(totalTXBytes),
-		Timestamp:  now,
-	}, counterSampled)
 
 	// An md array's I/O is already counted on its members, so the total leaves
 	// out arrays built on reported disks. raid, unlike host.RAID, still holds
 	// the vendor system arrays. Totals over different disks are not comparable,
-	// so each set of left-out arrays has its own rate series.
+	// so each set of left-out arrays has its own rate series. So does each disk:
+	// one that joins the report later brings its whole count since boot.
 	arraysOnDisks := mdArraysOnReportedDisks(raid, host.DiskIO)
-	var totalDiskReadBytes, totalDiskWriteBytes uint64
+	diskReadRate, diskWriteRate := -1.0, -1.0
 	for _, d := range host.DiskIO {
 		if slices.Contains(arraysOnDisks, normalizeHostDiskDevice(d.Device)) {
 			continue
 		}
-		totalDiskReadBytes += d.ReadBytes
-		totalDiskWriteBytes += d.WriteBytes
+		diskRateKey := fmt.Sprintf("agent-disk:%s:%s:%s", host.ID, strings.Join(arraysOnDisks, ","), d.Device)
+		read, write, _, _, _ := m.rateTracker.calculateSampledRates(diskRateKey, IOMetrics{
+			DiskRead:  int64(d.ReadBytes),
+			DiskWrite: int64(d.WriteBytes),
+			Timestamp: now,
+		}, counterSampled)
+		if read >= 0 {
+			diskReadRate = max(diskReadRate, 0) + read
+		}
+		if write >= 0 {
+			diskWriteRate = max(diskWriteRate, 0) + write
+		}
 	}
-	diskRateKey := fmt.Sprintf("agent-disks:%s:%s", host.ID, strings.Join(arraysOnDisks, ","))
-	diskReadRate, diskWriteRate, _, _, _ := m.rateTracker.calculateSampledRates(diskRateKey, IOMetrics{
-		DiskRead:  int64(totalDiskReadBytes),
-		DiskWrite: int64(totalDiskWriteBytes),
-		Timestamp: now,
-	}, counterSampled)
 
 	// Store computed rates on the host model so they flow through to unified resources
 	if netInRate >= 0 {
@@ -5158,7 +5222,7 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 		}
 	}
 	m.state.SetConnectionHealth(hostConnectionPrefix+host.ID, true)
-	m.supersedeStaleHostAgentDuplicates(host, tokenRecord, existingHostModels)
+	m.supersedeStaleHostAgentDuplicates(host, tokenRecord, existingHosts)
 
 	// Update the linked PVE node to point back to this host agent
 	if host.LinkedNodeID != "" {
@@ -5285,7 +5349,11 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 				m.metricsStore.Write("agent", host.ID, "diskwrite", diskWriteRate, now)
 			}
 		}
-		m.writeLibvirtDomainMetrics(host, now)
+		// A report that could not read libvirt keeps the last inventory, which
+		// is not a new reading to chart.
+		if report.Libvirt != nil {
+			m.writeLibvirtDomainMetrics(host, now)
+		}
 	}
 
 	// Store cluster peer sensor data if present and evict stale entries
@@ -6612,6 +6680,7 @@ func (m *Monitor) cleanupTrackingMaps(now time.Time) {
 		if ts.Before(cutoff) {
 			delete(m.lastPVEBackupPoll, instanceID)
 			delete(m.pveBackupInventoryReady, instanceID)
+			delete(m.pveIgnoredGuests, instanceID)
 			delete(m.pveBackupTemplateSubjects, instanceID)
 			cleaned++
 		}
@@ -6761,6 +6830,7 @@ func (m *Monitor) cleanupRRDCache(now time.Time) {
 			delete(m.vmFSInfoCache, key)
 		}
 	}
+	m.cleanupGuestAgentUncertainLocked(now, vmAgentMemCleanupMaxAge)
 	m.rrdCacheMu.Unlock()
 
 	logCacheExpiries(expiredNodes, "node", "fetchedAt", "Cleaned up stale RRD cache entry")
@@ -7055,6 +7125,25 @@ func dockerHealthProbeFromReport(health string, probe *agentsdocker.ContainerHea
 		out.HTTPStatus = probe.HTTPStatus
 	}
 	return out
+}
+
+func dockerPodmanFromReport(podman *agentsdocker.PodmanContainer) *models.DockerPodmanContainer {
+	if podman == nil {
+		return nil
+	}
+	text := func(value string) string { return truncateReportedUTF8(value, maxReportedDockerTextBytes) }
+	return &models.DockerPodmanContainer{
+		PodName:           text(podman.PodName),
+		PodID:             text(podman.PodID),
+		Infra:             podman.Infra,
+		ComposeProject:    text(podman.ComposeProject),
+		ComposeService:    text(podman.ComposeService),
+		ComposeWorkdir:    text(podman.ComposeWorkdir),
+		ComposeConfigHash: text(podman.ComposeConfig),
+		AutoUpdatePolicy:  text(podman.AutoUpdatePolicy),
+		AutoUpdateRestart: text(podman.AutoUpdateRestart),
+		UserNamespace:     text(podman.UserNS),
+	}
 }
 
 // dockerFailureLogFromReport keeps a reported failure log only in the shape

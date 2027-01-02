@@ -198,6 +198,8 @@ type AIHandler struct {
 
 var chatStreamIdleProgressInterval = 2500 * time.Millisecond
 
+var chatStreamHeartbeatInterval = 5 * time.Second
+
 const chatStreamIdleProgressMessage = "Assistant is still working; waiting for the next stream event."
 
 // SetReportNarratorResolver wires the optional per-tenant
@@ -2611,9 +2613,13 @@ func (h *AIHandler) HandleChat(w http.ResponseWriter, r *http.Request) {
 	// Heartbeat
 	heartbeatDone := make(chan struct{})
 	var clientDisconnected atomic.Bool
+	// Writing to a response after its handler returned can crash the server, so
+	// the handler waits for the writers below.
+	var backgroundWriters sync.WaitGroup
+	defer backgroundWriters.Wait()
 
-	go func() {
-		ticker := time.NewTicker(5 * time.Second)
+	backgroundWriters.Go(func() {
+		ticker := time.NewTicker(chatStreamHeartbeatInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -2636,7 +2642,7 @@ func (h *AIHandler) HandleChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	}()
+	})
 	defer close(heartbeatDone)
 
 	// Write helper
@@ -2682,7 +2688,7 @@ func (h *AIHandler) HandleChat(w http.ResponseWriter, r *http.Request) {
 	defer finishAssistantExecution()
 
 	if chatStreamIdleProgressInterval > 0 {
-		go func() {
+		backgroundWriters.Go(func() {
 			ticker := time.NewTicker(chatStreamIdleProgressInterval)
 			defer ticker.Stop()
 			for {
@@ -2713,7 +2719,7 @@ func (h *AIHandler) HandleChat(w http.ResponseWriter, r *http.Request) {
 					})
 				}
 			}
-		}()
+		})
 	}
 
 	requestSessionID := strings.TrimSpace(req.SessionID)

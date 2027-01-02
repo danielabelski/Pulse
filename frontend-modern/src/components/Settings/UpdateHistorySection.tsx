@@ -1,12 +1,15 @@
 import { Component, For, Show, createResource, createSignal } from 'solid-js';
 import HistoryIcon from 'lucide-solid/icons/history';
 import { UpdatesAPI, type UpdateHistoryEntry } from '@/api/updates';
+import { presentationPolicyIsReadOnly } from '@/stores/sessionPresentationPolicy';
+import { sessionCanApplySystemUpdates } from '@/stores/sessionSettingsCapabilities';
 import { updateStore } from '@/stores/updates';
 import { Button } from '@/components/shared/Button';
 import { Dialog } from '@/components/shared/Dialog';
 import { LoadingSpinner } from '@/components/shared/LoadingSpinner';
 import { getShippedDocUrl } from '@/utils/docsLinks';
 import { describeUpdateHistoryFailure } from './updateHistoryPresentation';
+import { restoreFocusAfterBusy } from '@/utils/focusIfLost';
 
 const HISTORY_LIMIT = 20;
 
@@ -33,13 +36,13 @@ const actionLabel = (entry: UpdateHistoryEntry): string => {
 const statusPresentation = (status: string): { label: string; className: string } => {
   switch (status) {
     case 'success':
-      return { label: 'Succeeded', className: 'text-emerald-600 dark:text-emerald-400' };
+      return { label: 'Succeeded', className: 'text-emerald-700 dark:text-emerald-400' };
     case 'failed':
-      return { label: 'Failed', className: 'text-red-600 dark:text-red-400' };
+      return { label: 'Failed', className: 'text-red-700 dark:text-red-400' };
     case 'in_progress':
       return { label: 'In progress', className: 'text-blue-600 dark:text-blue-400' };
     case 'rolled_back':
-      return { label: 'Rolled back', className: 'text-amber-600 dark:text-amber-400' };
+      return { label: 'Rolled back', className: 'text-amber-700 dark:text-amber-400' };
     case 'cancelled':
       return { label: 'Cancelled', className: 'text-muted' };
     default:
@@ -61,6 +64,9 @@ export const UpdateHistorySection: Component = () => {
   const [history, { refetch }] = createResource(() => UpdatesAPI.listUpdateHistory(HISTORY_LIMIT));
   const [confirmEntry, setConfirmEntry] = createSignal<UpdateHistoryEntry | null>(null);
   const [isStartingRollback, setIsStartingRollback] = createSignal(false);
+  const canStartRollback = () => !presentationPolicyIsReadOnly() && sessionCanApplySystemUpdates();
+
+  restoreFocusAfterBusy(isStartingRollback);
 
   const startRollback = async () => {
     const entry = confirmEntry();
@@ -90,10 +96,10 @@ export const UpdateHistorySection: Component = () => {
   return (
     <div class="space-y-4">
       <div>
-        <h4 class="flex items-center gap-2 text-sm font-medium text-base-content">
+        <h3 class="flex items-center gap-2 text-sm font-medium text-base-content">
           <HistoryIcon class="w-4 h-4" aria-hidden="true" />
           Update History
-        </h4>
+        </h3>
         <p class="mt-1 text-xs text-muted">
           Updates applied through Pulse, with version rollback using a retained backup.
         </p>
@@ -102,8 +108,8 @@ export const UpdateHistorySection: Component = () => {
       <Show
         when={!history.loading}
         fallback={
-          <div class="flex items-center gap-2 text-sm text-muted">
-            <LoadingSpinner size="sm" label="Loading update history" />
+          <div class="flex items-center gap-2 text-sm text-muted" role="status">
+            <LoadingSpinner size="sm" />
             Loading update history...
           </div>
         }
@@ -166,12 +172,13 @@ export const UpdateHistorySection: Component = () => {
                             {status.label}
                           </div>
                           <div class="col-start-2 row-start-2 row-span-2 self-center justify-self-end md:col-auto md:row-auto md:row-span-1 md:justify-self-auto md:px-3 md:py-2 md:text-right">
-                            <Show when={canRollBack(entry)}>
+                            <Show when={canStartRollback() && canRollBack(entry)}>
                               <Button
                                 variant="dangerOutline"
                                 size="xs"
                                 type="button"
                                 class="min-h-11 whitespace-nowrap md:min-h-0"
+                                aria-label={`Roll back to ${versionFrom}`}
                                 onClick={() => setConfirmEntry(entry)}
                               >
                                 Roll back

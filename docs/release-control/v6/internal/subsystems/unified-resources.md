@@ -883,6 +883,9 @@ rows/drawer with synthetic evidence; browser proof is retained separately and
 establishes no installed/native recovery.
 
 
+The resource list returns an empty page, with the real total, for any page number past the end, however large.
+Proof: `TestPaginateBoundsPastTheLastPage`.
+
 ### Workloads preserve platform guest interfaces — issue #2757
 
 Both the `/api/resources` and owning canonical-snapshot Workloads projections
@@ -1964,6 +1967,12 @@ distinction afterwards. The unified risk projection gates wearout on
 `storagehealth.WearoutReported` so its verdict and the server-side alert verdict
 about the same disk cannot diverge.
 
+`PhysicalDiskMeta.WearoutSpent` (`wearoutSpent`, omitted when false) marks a `0`
+that a source proved. It is decided from the reporting source's own disk type or
+its percentage used, before a merge can replace `ssd` with an agent's `sata` or
+`sas`, and it moves with `Wearout` from then on. A `0` without it on a link-only
+type stays absent evidence. `physical_disk_spent_test.go` pins both.
+
 ### Coverage rows preserve unknown backup chronology
 
 The existing Proxmox backup Coverage projection carries unknown-date flags
@@ -2253,7 +2262,11 @@ workflow tab; legacy object routes such as `/kubernetes/pods`,
 render through `frontend-modern/src/features/kubernetes/KubernetesPodsTable.tsx`
 with Pod phase, container readiness, restart, owner, node, image, and age fields
 from the Kubernetes API projection. A running Pod whose agent reports it stuck
-in deletion is a warning, not online. Each Kubernetes row's status words read in
+in deletion is a warning, not online. A Pending claim that waits for its first
+pod is unknown, not a warning, and a volume or claim being deleted is a warning.
+A Deployment or autoscaler with a stopped condition is a warning even when its
+counts look right, and a Job's own state decides over its pod counts.
+Each Kubernetes row's status words read in
 its dot's colour through `getPlatformStatusTextToneClass`: a Pod's Status
 ("CrashLoopBackOff" red, "Pending" amber, Running plain), a Deployment's Ready
 count while replicas are short, a controller's Exceptions. The Pods Status
@@ -12335,3 +12348,19 @@ only when `storage.consumerIds` is absent or contains no usable IDs. Proof:
 Proxmox guests join pools by the volumes behind their disks. A container names them in `ProxmoxData.Disks`;
 a VM names them in `ProxmoxData.DiskVolumes`, because its `Disks` are the filesystems its guest agent reports.
 `DiskVolumes` is internal (`json:"-"`) and each native VM observation replaces it. Proof: `storage_consumers_test.go`.
+
+### Docker inventory carries its own time and usage (1 January 2027)
+
+Containers, images, volumes, networks and Swarm objects take their last-seen time from the
+inventory, not from the host, which can keep reporting while its runtime does not answer.
+`DockerContainerUsageReported` is the one test of whether a host's reports carry container usage. A
+container that was only listed has no usage metrics, instead of zeros. `oomKilled` is part of the
+frontend container type and its details say when memory ran out.
+Proof: `TestApplyDockerReportWithoutInventoryLeavesContainersStale`,
+`TestApplyDockerReportSummaryHasNoContainerUsage`, `dockerContainerStatePresentation.test.ts`.
+
+### A failed md0 or md1 marks its machine (1 January 2027)
+
+`resourceFromHost` leaves an array out of a machine's storage risk only when
+`storagehealth.IsVendorManagedSystemRAIDArray` says its vendor manages it, not for every array named
+md0 or md1. Proof: `TestDegradedMD0ReachesGenericHostStatus`.

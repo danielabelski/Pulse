@@ -129,6 +129,29 @@ func (r *Router) handleGetRelayConfig(w http.ResponseWriter, req *http.Request) 
 	json.NewEncoder(w).Encode(resp)
 }
 
+// editRelayConfig changes the saved relay settings under relayConfigMu, and
+// returns them as they were and as they are now. It releases the lock before
+// returning, because restarting the client loads the settings again. A change
+// that refuses the request writes the response and returns false.
+func (r *Router) editRelayConfig(w http.ResponseWriter, name string, change func(*relay.Config) bool) (prev, cfg *relay.Config, ok bool) {
+	r.relayConfigMu.Lock()
+	defer r.relayConfigMu.Unlock()
+	prev, err := r.persistence.LoadRelayConfig()
+	if err != nil {
+		http.Error(w, "failed to load "+name, http.StatusInternalServerError)
+		return nil, nil, false
+	}
+	edited := *prev
+	if !change(&edited) {
+		return nil, nil, false
+	}
+	if err := r.persistence.SaveRelayConfig(edited); err != nil {
+		http.Error(w, "failed to save "+name, http.StatusInternalServerError)
+		return nil, nil, false
+	}
+	return prev, &edited, true
+}
+
 func (r *Router) handleUpdateRelayConfig(w http.ResponseWriter, req *http.Request) {
 	var update struct {
 		Enabled              *bool   `json:"enabled"`
@@ -141,59 +164,54 @@ func (r *Router) handleUpdateRelayConfig(w http.ResponseWriter, req *http.Reques
 		return
 	}
 
-	prev, err := r.persistence.LoadRelayConfig()
-	if err != nil {
-		http.Error(w, "failed to load relay config", http.StatusInternalServerError)
-		return
-	}
+	r.relayEditMu.Lock()
+	defer r.relayEditMu.Unlock()
+	identityGenerated := false
+	prev, cfg, ok := r.editRelayConfig(w, "relay config", func(cfg *relay.Config) bool {
+		if update.Enabled != nil {
+			cfg.Enabled = *update.Enabled
+		}
+		if update.ServerURL != nil && *update.ServerURL != "" {
+			// The relay client refuses such an address too, but only in the log
+			// after this request has answered ok.
+			if *update.ServerURL != cfg.ServerURL {
+				if err := relay.ValidateServerURL(*update.ServerURL); err != nil {
+					http.Error(w, "server_url is invalid: "+err.Error(), http.StatusBadRequest)
+					return false
+				}
+			}
+			cfg.ServerURL = *update.ServerURL
+		}
+		if update.InstanceSecret != nil {
+			cfg.InstanceSecret = *update.InstanceSecret
+		}
+		if update.AlertMinimumSeverity != nil {
+			switch strings.ToLower(strings.TrimSpace(*update.AlertMinimumSeverity)) {
+			case "", relay.AlertMinimumSeverityAll, relay.AlertMinimumSeverityCritical:
+			default:
+				http.Error(w, "alert_minimum_severity must be all or critical", http.StatusBadRequest)
+				return false
+			}
+			cfg.AlertMinimumSeverity = relay.NormalizeAlertMinimumSeverity(*update.AlertMinimumSeverity)
+		}
 
-	// Apply updates to a copy
-	cfg := *prev
-	if update.Enabled != nil {
-		cfg.Enabled = *update.Enabled
-	}
-	if update.ServerURL != nil && *update.ServerURL != "" {
-		cfg.ServerURL = *update.ServerURL
-		// The relay client refuses such an address too, but only in the log
-		// after this request has answered ok.
-		if cfg.ServerURL != prev.ServerURL {
-			if err := relay.ValidateServerURL(cfg.ServerURL); err != nil {
-				http.Error(w, "server_url is invalid: "+err.Error(), http.StatusBadRequest)
-				return
+		// Generate a full identity keypair on first enable, or repair a partial
+		// identity so the running client can sign mobile key exchanges.
+		if cfg.Enabled {
+			generated, err := ensureRelayIdentityKeyPair(cfg)
+			if err != nil {
+				log.Error().Err(err).Msg("Failed to generate relay identity keypair")
+				http.Error(w, "failed to generate identity keypair", http.StatusInternalServerError)
+				return false
+			}
+			identityGenerated = generated
+			if identityGenerated {
+				log.Info().Str("fingerprint", cfg.IdentityFingerprint).Msg("Generated relay instance identity keypair")
 			}
 		}
-	}
-	if update.InstanceSecret != nil {
-		cfg.InstanceSecret = *update.InstanceSecret
-	}
-	if update.AlertMinimumSeverity != nil {
-		switch strings.ToLower(strings.TrimSpace(*update.AlertMinimumSeverity)) {
-		case "", relay.AlertMinimumSeverityAll, relay.AlertMinimumSeverityCritical:
-		default:
-			http.Error(w, "alert_minimum_severity must be all or critical", http.StatusBadRequest)
-			return
-		}
-		cfg.AlertMinimumSeverity = relay.NormalizeAlertMinimumSeverity(*update.AlertMinimumSeverity)
-	}
-
-	// Generate a full identity keypair on first enable, or repair a partial
-	// identity so the running client can sign mobile key exchanges.
-	identityGenerated := false
-	if cfg.Enabled {
-		generated, err := ensureRelayIdentityKeyPair(&cfg)
-		if err != nil {
-			log.Error().Err(err).Msg("Failed to generate relay identity keypair")
-			http.Error(w, "failed to generate identity keypair", http.StatusInternalServerError)
-			return
-		}
-		identityGenerated = generated
-		if identityGenerated {
-			log.Info().Str("fingerprint", cfg.IdentityFingerprint).Msg("Generated relay instance identity keypair")
-		}
-	}
-
-	if err := r.persistence.SaveRelayConfig(cfg); err != nil {
-		http.Error(w, "failed to save relay config", http.StatusInternalServerError)
+		return true
+	})
+	if !ok {
 		return
 	}
 	r.relayMu.Lock()

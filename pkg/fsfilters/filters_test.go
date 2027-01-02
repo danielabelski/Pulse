@@ -161,9 +161,13 @@ func TestShouldSkipFilesystem(t *testing.T) {
 		{"autofs automount", "autofs", "/mnt/samba/share", 0, 0, true},
 		{"freebsd nullfs unbound lib", "nullfs", "/var/unbound/lib", 85 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024, true},
 		{"freebsd nullfs unbound python", "nullfs", "/var/unbound/usr/local/lib/python3.13", 85 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024, true},
+		// Up to FreeBSD 13.2 procfs reports one used block and none free.
+		{"freebsd procfs in a jail", "procfs", "/usr/local/bastille/jails/web/root/proc", 4096, 4096, true},
 		{"freebsd nullfs case insensitive", "NULLFS", "/var/unbound/lib", 85 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024, true},
 
 		// Network filesystem types
+		{"macos afp share", "afpfs", "/Volumes/Media", 1000000, 500000, true},
+		{"macos webdav share", "webdav", "/Volumes/dav", 1000000, 500000, true},
 		{"nfs mount", "nfs4", "/mnt/nas", 1000000, 500000, true},
 		{"cifs mount", "cifs", "/mnt/share", 1000000, 500000, true},
 		{"fuse.sshfs", "fuse.sshfs", "/mnt/remote", 1000000, 500000, true},
@@ -358,6 +362,10 @@ func TestIsVirtualBlockDevice(t *testing.T) {
 		{"optical drive with dev prefix", "/dev/sr1", true},
 		{"with dev prefix", "/dev/zram0", true},
 		{"uppercase prefix", "/DEV/ZD0", true},
+		{"emmc boot area", "mmcblk0boot1", true},
+		{"emmc rpmb area", "/dev/mmcblk0rpmb", true},
+		{"emmc chip", "mmcblk0", false},
+		{"emmc partition", "mmcblk0p1", false},
 		{"sata disk", "sda", false},
 		{"sata partition-ish", "sdb3", false},
 		{"nvme", "nvme0n1", false},

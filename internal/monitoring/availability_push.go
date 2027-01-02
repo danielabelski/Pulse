@@ -182,6 +182,7 @@ func (m *Monitor) RecordAvailabilityPushPing(
 	cleanedMessage := sanitizePushMessage(message)
 
 	var durationMs int64
+	m.availabilityPushMu.Lock()
 	m.mu.Lock()
 	if m.availabilityPushStates == nil {
 		m.availabilityPushStates = make(map[string]availabilityPushState)
@@ -254,6 +255,7 @@ func (m *Monitor) RecordAvailabilityPushPing(
 			time.Time{},
 		)
 	}
+	m.availabilityPushMu.Unlock()
 	m.saveAvailabilityPushStates()
 
 	if m.state != nil {
@@ -280,10 +282,12 @@ func (m *Monitor) evaluatePushAvailabilityTarget(target config.AvailabilityTarge
 		return
 	}
 	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
+		now = time.Now()
 	}
+	// Before UTC(), which drops the monotonic reading. A board without a clock
+	// battery starts hours behind, and setting its time must not end the wait.
+	startingUp := now.Sub(m.startTime) < availabilityPushStartupWait
+	now = now.UTC()
 
 	m.mu.Lock()
 	state := m.availabilityPushStates[target.ID]
@@ -308,14 +312,18 @@ func (m *Monitor) evaluatePushAvailabilityTarget(target config.AvailabilityTarge
 	}
 
 	deadline, missed := pushTargetMissedDeadline(target, state, now)
-	if !missed || now.Before(m.startTime.Add(availabilityPushStartupWait)) {
+	if !missed || startingUp {
 		return
 	}
 
+	m.availabilityPushMu.Lock()
 	m.mu.Lock()
 	currentState := m.availabilityPushStates[target.ID]
-	if currentState.LastMissedDeadline.Equal(deadline) {
+	// A ping, pause or removal since the state was read above makes this
+	// verdict out of date. The next evaluation judges the new state.
+	if currentState != state || currentState.LastMissedDeadline.Equal(deadline) {
 		m.mu.Unlock()
+		m.availabilityPushMu.Unlock()
 		return
 	}
 	currentState.LastMissedDeadline = deadline
@@ -338,6 +346,7 @@ func (m *Monitor) evaluatePushAvailabilityTarget(target config.AvailabilityTarge
 		"",
 		time.Time{},
 	)
+	m.availabilityPushMu.Unlock()
 	m.saveAvailabilityPushStates()
 	if m.state != nil {
 		m.updateResourceStore(m.currentStateWithScope())

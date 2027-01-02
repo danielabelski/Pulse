@@ -182,6 +182,18 @@ var linuxSMARTVirtualSubsystemTokens = []string{
 	"zfs",
 }
 
+type ataSMARTAttributeJSON = struct {
+	ID     int    `json:"id"`
+	Name   string `json:"name"`
+	Value  int    `json:"value"`
+	Worst  int    `json:"worst"`
+	Thresh int    `json:"thresh"`
+	Raw    struct {
+		Value  int64  `json:"value"`
+		String string `json:"string"`
+	} `json:"raw"`
+}
+
 // smartctlJSON represents the JSON output from smartctl --json=o.
 type smartctlJSON struct {
 	Smartctl struct {
@@ -216,21 +228,15 @@ type smartctlJSON struct {
 	} `json:"power_on_time"`
 	SCSIGrownDefectList                  *int64 `json:"scsi_grown_defect_list"`
 	SCSIPercentageUsedEnduranceIndicator *int   `json:"scsi_percentage_used_endurance_indicator"`
-	Temperature                          struct {
+	// smartctl 7.4 and later report the SCSI endurance figure here instead.
+	EnduranceUsed struct {
+		CurrentPercent *int `json:"current_percent"`
+	} `json:"endurance_used"`
+	Temperature struct {
 		Current int `json:"current"`
 	} `json:"temperature"`
 	ATASmartAttributes struct {
-		Table []struct {
-			ID     int    `json:"id"`
-			Name   string `json:"name"`
-			Value  int    `json:"value"`
-			Worst  int    `json:"worst"`
-			Thresh int    `json:"thresh"`
-			Raw    struct {
-				Value  int64  `json:"value"`
-				String string `json:"string"`
-			} `json:"raw"`
-		} `json:"table"`
+		Table []ataSMARTAttributeJSON `json:"table"`
 	} `json:"ata_smart_attributes"`
 	ATASCTStatus struct {
 		Current struct {
@@ -297,6 +303,7 @@ type smartTextFallback struct {
 
 var (
 	smartTextTempAttributeRE = regexp.MustCompile(`^\s*(190|194)\s+\S+.*-\s+(\d{1,3})\b`)
+	smartTextAttributeRowRE  = regexp.MustCompile(`^\s*(\d{1,3})\s+\S+\s+0x[0-9a-f]{4}(?:\s+\S+){6}\s+(\d.*)$`)
 	smartTextCurrentTempRE   = regexp.MustCompile(`(?i)^current(?: drive)? temperature:\s*(\d{1,3})\b`)
 	smartTextTemperatureRE   = regexp.MustCompile(`(?i)^temperature:\s*(\d{1,3})\b`)
 	linuxDirectSATDeviceRE   = regexp.MustCompile(`^((sd|hd)[a-z]+|sata[0-9]+)$`)
@@ -746,7 +753,15 @@ func linuxNVMeFabricsTransport(devicePath string) string {
 // basename and, for an NVMe controller, the namespace it canonicalizes to.
 func unionSMARTTargets(scanTargets []smartctlTarget, devices []string) []smartctlTarget {
 	covered := make(map[string]struct{}, len(scanTargets)*2)
+	targets := make([]smartctlTarget, 0, len(scanTargets))
 	for _, target := range scanTargets {
+		// A dual-port NVMe disk is scanned once for each of its controllers.
+		if isNVMeControllerName(filepath.Base(strings.TrimSpace(target.Path))) {
+			if _, ok := covered[canonicalBlockDeviceForScanPath(target.Path)]; ok {
+				continue
+			}
+		}
+		targets = append(targets, target)
 		if name := filepath.Base(strings.TrimSpace(target.Path)); name != "" && name != "." {
 			covered[name] = struct{}{}
 		}
@@ -755,7 +770,6 @@ func unionSMARTTargets(scanTargets []smartctlTarget, devices []string) []smartct
 		}
 	}
 
-	targets := append([]smartctlTarget(nil), scanTargets...)
 	for _, device := range devices {
 		name := filepath.Base(strings.TrimSpace(device))
 		if name == "" || name == "." {
@@ -915,6 +929,14 @@ func listBlockDevicesLinuxFromSysfs(diskExclude []string) ([]string, error) {
 				Msg("Skipping excluded device for SMART collection")
 			continue
 		}
+		if disk, ok := fsfilters.NVMeMultipathDisk(name); ok {
+			// The path shows that the disk is a local one. The disk's own
+			// entry was skipped above, because its sysfs node is virtual.
+			devicePath = "/dev/" + disk
+			if slices.Contains(devices, devicePath) || matchesDeviceExclude(disk, devicePath, diskExclude) {
+				continue
+			}
+		}
 		devices = append(devices, devicePath)
 	}
 
@@ -922,6 +944,9 @@ func listBlockDevicesLinuxFromSysfs(diskExclude []string) ([]string, error) {
 }
 
 func linuxSMARTSkipReasonSysfs(name string) string {
+	if fsfilters.IsEMMCHardwarePartition(name) {
+		return "eMMC hardware partition"
+	}
 	lowerName := strings.ToLower(name)
 	for _, prefix := range linuxSMARTVirtualPrefixes {
 		if strings.HasPrefix(lowerName, prefix) {
@@ -1011,6 +1036,9 @@ func listBlockDevicesLinuxFromLSBLK(ctx context.Context, diskExclude []string) (
 func linuxSMARTSkipReason(device lsblkDevice) string {
 	if !strings.EqualFold(strings.TrimSpace(device.Type), "disk") {
 		return "not a whole disk"
+	}
+	if fsfilters.IsEMMCHardwarePartition(device.Name) {
+		return "eMMC hardware partition"
 	}
 
 	name := strings.ToLower(strings.TrimSpace(device.Name))
@@ -1509,7 +1537,9 @@ func isNVMeControllerName(name string) bool {
 }
 
 // firstNVMeNamespace returns the lowest-numbered namespace block device for an
-// NVMe controller (e.g. "nvme0" -> "nvme0n1"), or "" when none is found.
+// NVMe controller (e.g. "nvme0" -> "nvme0n1"), or "" when none is found. The
+// second controller of a dual-port disk has no namespace of its own name, only a
+// path to the first one's ("nvme1" -> "nvme0c1n1" -> "nvme0n1").
 func firstNVMeNamespace(controller string) string {
 	entries, err := readDir("/sys/block")
 	if err != nil {
@@ -1517,8 +1547,13 @@ func firstNVMeNamespace(controller string) string {
 	}
 	prefix := controller + "n"
 	best := ""
+	pathOf := ""
 	for _, entry := range entries {
 		name := strings.TrimSpace(entry.Name())
+		if disk, ok := fsfilters.NVMeMultipathDisk(name); ok && strings.Contains(name, "c"+strings.TrimPrefix(prefix, "nvme")) &&
+			(pathOf == "" || disk < pathOf) {
+			pathOf = disk
+		}
 		if !strings.HasPrefix(name, prefix) {
 			continue
 		}
@@ -1537,6 +1572,9 @@ func firstNVMeNamespace(controller string) string {
 		if best == "" || number < bestNumber {
 			best = name
 		}
+	}
+	if best == "" {
+		return pathOf
 	}
 	return best
 }
@@ -2188,17 +2226,7 @@ func enrichSATADeviceStatisticsEndurance(ctx context.Context, smartctlPath strin
 	return current
 }
 
-func hasATASSDWearAttribute(table []struct {
-	ID     int    `json:"id"`
-	Name   string `json:"name"`
-	Value  int    `json:"value"`
-	Worst  int    `json:"worst"`
-	Thresh int    `json:"thresh"`
-	Raw    struct {
-		Value  int64  `json:"value"`
-		String string `json:"string"`
-	} `json:"raw"`
-}) bool {
+func hasATASSDWearAttribute(table []ataSMARTAttributeJSON) bool {
 	for _, attr := range table {
 		switch attr.ID {
 		case 177, 202, 231, 233:
@@ -2380,10 +2408,29 @@ func parseSMARTTextOutput(text string, target smartctlTarget) (*DiskSMART, error
 	default:
 		result.Collection.Temperature = diskinventory.Unsupported("smartctl_text", "device did not expose a temperature reading")
 	}
-	if result.Health == "UNKNOWN" && result.Temperature == 0 && !result.Standby {
+	result.Attributes = parseSMARTTextAttributes(text, result.Model)
+	if result.Health == "UNKNOWN" && result.Temperature == 0 && result.Attributes == nil && !result.Standby {
 		return nil, errSMARTDataUnavailable
 	}
 	return result, nil
+}
+
+// parseSMARTTextAttributes reads the ATA attribute table that smartctl builds
+// without JSON support (6.x, as on Synology DSM) only print as text.
+func parseSMARTTextAttributes(text, model string) *SMARTAttributes {
+	var data smartctlJSON
+	data.ModelName = model
+	for _, line := range strings.Split(text, "\n") {
+		matches := smartTextAttributeRowRE.FindStringSubmatch(strings.TrimRight(line, " \r"))
+		if matches == nil {
+			continue
+		}
+		var row ataSMARTAttributeJSON
+		row.ID, _ = strconv.Atoi(matches[1])
+		row.Raw.String = matches[2]
+		data.ATASmartAttributes.Table = append(data.ATASmartAttributes.Table, row)
+	}
+	return parseSMARTAttributes(&data, "sata")
 }
 
 func applySMARTTextFallback(result *DiskSMART, fallback smartTextFallback) {
@@ -2433,6 +2480,7 @@ func parseSMARTTextFallback(text string) smartTextFallback {
 			fallback.Serial = strings.TrimSpace(line[len("Serial Number:"):])
 		case strings.Contains(lower, "device is in standby"),
 			strings.Contains(lower, "device is in sleep"),
+			strings.Contains(lower, "device is in low power"),
 			strings.Contains(lower, "standby (os)"):
 			// "device is in standby" deliberately drops the " mode" suffix:
 			// smartctl names EPC states STANDBY_Y / STANDBY (OS), and the
@@ -2483,6 +2531,10 @@ func parseSMARTHealthText(line string) string {
 	case strings.Contains(lower, "passed"), strings.Contains(lower, "ok"):
 		return "PASSED"
 	case strings.Contains(lower, "failed"):
+		return "FAILED"
+	case strings.Contains(lower, "failure") && !strings.Contains(lower, "(false)"):
+		// A SAS disk never says "failed". It names the failure it predicts,
+		// with "(FALSE)" when that is only a test of the warning itself.
 		return "FAILED"
 	default:
 		return ""
@@ -2535,15 +2587,22 @@ func parseSMARTAttributes(data *smartctlJSON, diskType string) *SMARTAttributes 
 			defects := *data.SCSIGrownDefectList
 			attrs.ReallocatedSectors = &defects
 		}
-		if data.SCSIPercentageUsedEnduranceIndicator != nil {
+		enduranceUsed := data.SCSIPercentageUsedEnduranceIndicator
+		if enduranceUsed == nil {
+			enduranceUsed = data.EnduranceUsed.CurrentPercent
+		}
+		if enduranceUsed != nil {
 			hasData = true
-			used := *data.SCSIPercentageUsedEnduranceIndicator
+			used := *enduranceUsed
 			attrs.PercentageUsed = &used
 		}
 	} else {
 		var kingstonA400LifeLeft *int
 		for _, attr := range data.ATASmartAttributes.Table {
 			hasData = true
+			if isSMARTVolumeCounter(attr.Name) {
+				continue
+			}
 			raw := parseRawValue(attr.Raw.String, attr.Raw.Value)
 			switch attr.ID {
 			case 5:
@@ -2557,6 +2616,9 @@ func parseSMARTAttributes(data *smartctlJSON, diskType string) *SMARTAttributes 
 				attrs.PowerCycles = &v
 			case 197:
 				v := raw
+				if v == 1 && isUnreliablePendingCounter(attr.Name) {
+					v = 0
+				}
 				attrs.PendingSectors = &v
 			case 198:
 				v := raw
@@ -2588,6 +2650,31 @@ func parseSMARTAttributes(data *smartctlJSON, diskType string) *SMARTAttributes 
 		return nil
 	}
 	return attrs
+}
+
+// smartVolumeCounterRE matches smartctl's names for attributes that count data
+// moved, or nothing at all.
+var smartVolumeCounterRE = regexp.MustCompile(`(?i)_(GiB|LBAs|\d+MiB)$|_Sectors_Tot_Ct$|^Not_(In_Use|Supported)$`)
+
+// isSMARTVolumeCounter reports an attribute whose ID usually counts bad sectors
+// or link errors but which this drive uses for something else. OCZ Vertex 4,
+// Vector and Intrepid SSDs keep Host_Reads_GiB at ID 198 and Host_Writes_GiB at
+// ID 199, so going by ID alone reads every gigabyte as a bad sector.
+func isSMARTVolumeCounter(name string) bool {
+	return smartVolumeCounterRE.MatchString(strings.TrimSpace(name))
+}
+
+// isUnreliablePendingCounter reports the pending-sector counter of Crucial and
+// Micron SSDs, which flips between 0 and 1 on healthy drives (smartmontools
+// ticket 1227). smartctl renames it on the drives it knows to do so. Counts
+// above 1 are not part of that fault.
+func isUnreliablePendingCounter(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "current_pending_ecc_cnt", "bogus_current_pend_sect":
+		return true
+	default:
+		return false
+	}
 }
 
 // parseRawValue extracts the primary integer from a SMART attribute's raw string.

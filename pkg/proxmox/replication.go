@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rcourtman/pulse-go-rewrite/internal/utils"
 	"github.com/rs/zerolog/log"
 )
 
@@ -49,6 +50,12 @@ type ReplicationJob struct {
 // job with status data (last_sync, next_sync, duration, fail_count, state) from
 // /nodes/{node}/replication/{id}/status.
 func (c *Client) GetReplicationStatus(ctx context.Context) ([]ReplicationJob, error) {
+	return c.GetReplicationStatusForNodes(ctx, nil)
+}
+
+// GetReplicationStatusForNodes returns the same jobs, but asks for the status
+// only of jobs whose source node allowed accepts. A nil allowed accepts all.
+func (c *Client) GetReplicationStatusForNodes(ctx context.Context, allowed func(node string) bool) ([]ReplicationJob, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -82,7 +89,7 @@ func (c *Client) GetReplicationStatus(ctx context.Context) ([]ReplicationJob, er
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if unreachable[jobs[i].Source] {
+		if unreachable[jobs[i].Source] || (allowed != nil && !allowed(jobs[i].Source)) {
 			jobs[i].LastSyncStatus = ""
 			continue
 		}
@@ -629,6 +636,15 @@ func floatFromAny(value interface{}) (float64, bool) {
 }
 
 func parseReplicationTime(value interface{}) (*time.Time, int64) {
+	at, unix := decodeReplicationTime(value)
+	// Encoding a time past year 9999 fails the whole list of jobs.
+	if utils.EncodableUnixSeconds(unix) == 0 {
+		return nil, 0
+	}
+	return at, unix
+}
+
+func decodeReplicationTime(value interface{}) (*time.Time, int64) {
 	switch v := value.(type) {
 	case nil:
 		return nil, 0

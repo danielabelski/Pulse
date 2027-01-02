@@ -15,6 +15,7 @@ import (
 	"github.com/rcourtman/pulse-go-rewrite/internal/models"
 	"github.com/rcourtman/pulse-go-rewrite/internal/monitoring/errors"
 	"github.com/rcourtman/pulse-go-rewrite/internal/recovery"
+	"github.com/rcourtman/pulse-go-rewrite/internal/utils"
 	"github.com/rcourtman/pulse-go-rewrite/pkg/metrics"
 	"github.com/rcourtman/pulse-go-rewrite/pkg/pbs"
 	"github.com/rcourtman/pulse-go-rewrite/pkg/pmg"
@@ -96,6 +97,9 @@ func pbsJobHealthEvidenceFromFacts(facts []pbs.JobHealthEvidence, observedAt tim
 	}
 	out := make([]models.PBSJobHealthEvidence, 0, len(facts))
 	for _, fact := range facts {
+		fact.LastRunEndtime = utils.EncodableUnixSeconds(fact.LastRunEndtime)
+		fact.TaskEndTime = utils.EncodableUnixSeconds(fact.TaskEndTime)
+		fact.NextRun = utils.EncodableUnixSeconds(fact.NextRun)
 		evidence := models.PBSJobHealthEvidence{
 			ID:             fact.ID,
 			Family:         fact.Family,
@@ -651,6 +655,9 @@ func (m *Monitor) pollPBSInstance(ctx context.Context, instanceName string, clie
 		} else {
 			datastores, err = client.GetDatastoresFiltered(ctx, includeDatastore)
 		}
+		if err == nil && len(datastores) == 0 {
+			err = client.CheckDatastoresHidden(ctx)
+		}
 		if err != nil {
 			datastoreDiscoveryErr = err
 			noteReadFailure("pbs_datastore_discovery")
@@ -959,6 +966,7 @@ func (m *Monitor) pollPBSBackupsAsyncWithLogger(instanceName string, client *pbs
 			return
 		}
 		if discoveryErr != nil {
+			owner.unread = true
 			current, err := m.publishPBSBackupDiscoveryFailure(backupCtx, instanceName, discoveryErr)
 			if !current {
 				return
@@ -1152,12 +1160,25 @@ func (m *Monitor) publishPMGStartupFailure(pmgInst config.PMGInstance, monErr er
 	}
 	m.setProviderConnectionHealth(InstanceTypePMG, pmgInst.Name, false)
 	if m.state != nil {
-		m.state.UpdatePMGInstance(offline)
+		m.state.UpdatePMGInstance(m.keepLastPMGReading(offline))
 	}
 	if m.alertManager != nil {
 		m.ensurePublishedForAlerts(offline.ID)
 		m.alertManager.CheckPMGWithNodeQueueObservations(offline, nil)
 	}
+}
+
+// keepLastPMGReading carries the last figures and their time into a failed
+// poll, as keepLastPBSReading does. The gateway reads as offline, and its
+// figures as old instead of missing or zero.
+func (m *Monitor) keepLastPMGReading(instance models.PMGInstance) models.PMGInstance {
+	previous, ok := m.state.PMGInstanceByID(instance.ID)
+	if !ok {
+		return instance
+	}
+	previous.Name, previous.Host, previous.GuestURL = instance.Name, instance.Host, instance.GuestURL
+	previous.Status, previous.ConnectionHealth = instance.Status, instance.ConnectionHealth
+	return previous
 }
 
 // pmgMailCountHours is how many full hours /statistics/mailcount covers when
@@ -1310,7 +1331,7 @@ func (m *Monitor) pollPMGInstance(ctx context.Context, instanceName string, clie
 		pollErr = monErr
 		logger.Error().Err(monErr).Str("instance", instanceName).Msg("failed to connect to PMG instance")
 		m.setProviderConnectionHealth(InstanceTypePMG, instanceName, false)
-		m.state.UpdatePMGInstance(pmgInst)
+		m.state.UpdatePMGInstance(m.keepLastPMGReading(pmgInst))
 
 		// Check PMG offline status against alert thresholds
 		if m.alertManager != nil {
@@ -1454,7 +1475,7 @@ func (m *Monitor) pollPMGInstance(ctx context.Context, instanceName string, clie
 
 		for _, b := range backups {
 			timestamp := b.Timestamp.Int64()
-			backupTime := time.Unix(timestamp, 0)
+			backupTime := time.Unix(utils.EncodableUnixSeconds(timestamp), 0)
 			backupID := fmt.Sprintf("pmg-%s-%s-%d", instanceName, nodeName, timestamp)
 			if _, exists := seenBackupIDs[backupID]; exists {
 				continue
@@ -1538,7 +1559,7 @@ func (m *Monitor) pollPMGInstance(ctx context.Context, instanceName string, clie
 				if entry.Index.Int() >= pmgMailCountHours {
 					continue
 				}
-				ts := time.Unix(entry.Time.Int64(), 0)
+				ts := time.Unix(utils.EncodableUnixSeconds(entry.Time.Int64()), 0)
 				points = append(points, models.PMGMailCountPoint{
 					Timestamp:   ts,
 					Count:       entry.Count.Float64(),

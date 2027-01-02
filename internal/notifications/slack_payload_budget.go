@@ -157,49 +157,31 @@ func fitSlackPayload(payload []byte) []byte {
 		}
 	}
 
-	if rawBlocks, hasBlocks := body["blocks"]; hasBlocks {
-		if blocks, ok := rawBlocks.([]any); ok {
-			fitted, blocksChanged := fitSlackBlocks(blocks)
-			if blocksChanged {
-				if len(fitted) == 0 {
-					delete(body, "blocks")
-				} else {
-					body["blocks"] = fitted
-				}
-				changed = true
-			}
-		}
+	if fitSlackBlocksField(body) {
+		changed = true
 	}
 
 	if rawAttachments, hasAttachments := body["attachments"]; hasAttachments {
 		if attachments, ok := rawAttachments.([]any); ok {
 			for _, rawAtt := range attachments {
-				att, ok := rawAtt.(map[string]any)
-				if !ok {
-					continue
-				}
-				if rawAttBlocks, ok := att["blocks"].([]any); ok {
-					fitted, blocksChanged := fitSlackBlocks(rawAttBlocks)
-					if blocksChanged {
-						if len(fitted) == 0 {
-							delete(att, "blocks")
-						} else {
-							att["blocks"] = fitted
-						}
-						changed = true
-					}
+				if att, ok := rawAtt.(map[string]any); ok && fitSlackBlocksField(att) {
+					changed = true
 				}
 			}
+			if len(attachments) == 0 {
+				delete(body, "attachments")
+				changed = true
+			}
+		} else {
+			delete(body, "attachments")
+			changed = true
 		}
 	}
 
-	// If fitting removed all blocks and no attachments remain, ensure top-level
-	// text is non-empty so Slack does not reject an empty message with no_text.
-	_, hasBlocks := body["blocks"]
-	_, hasAttachments := body["attachments"]
-	if changed && !hasBlocks && !hasAttachments {
-		text, _ := body["text"].(string)
-		if strings.TrimSpace(text) == "" {
+	// If fitting left no blocks or renderable attachments, ensure top-level
+	// text is non-empty so Slack does not reject the payload with no_text.
+	if changed && !hasSlackRenderableContent(body) {
+		if text, _ := body["text"].(string); strings.TrimSpace(text) == "" {
 			body["text"] = "Pulse Alert"
 		}
 	}
@@ -211,6 +193,53 @@ func fitSlackPayload(payload []byte) []byte {
 		return encoded
 	}
 	return payload
+}
+
+func fitSlackBlocksField(container map[string]any) bool {
+	rawBlocks, exists := container["blocks"]
+	if !exists {
+		return false
+	}
+	blocks, ok := rawBlocks.([]any)
+	if !ok {
+		delete(container, "blocks")
+		return true
+	}
+	fitted, changed := fitSlackBlocks(blocks)
+	if !changed {
+		return false
+	}
+	if len(fitted) == 0 {
+		delete(container, "blocks")
+	} else {
+		container["blocks"] = fitted
+	}
+	return true
+}
+
+func hasSlackRenderableContent(body map[string]any) bool {
+	if _, hasBlocks := body["blocks"]; hasBlocks {
+		return true
+	}
+	attachments, _ := body["attachments"].([]any)
+	for _, rawAtt := range attachments {
+		att, ok := rawAtt.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, hasBlocks := att["blocks"]; hasBlocks {
+			return true
+		}
+		if fields, ok := att["fields"].([]any); ok && len(fields) > 0 {
+			return true
+		}
+		for _, key := range []string{"text", "fallback", "pretext", "title"} {
+			if value, _ := att[key].(string); strings.TrimSpace(value) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func fitSlackBlocks(blocks []any) ([]any, bool) {
@@ -227,27 +256,52 @@ func fitSlackBlocks(blocks []any) ([]any, bool) {
 			continue
 		}
 		keep, blockChanged := fitSlackBlock(block)
-		if blockChanged {
-			changed = true
-		}
+		changed = changed || blockChanged || !keep
 		if keep {
 			kept = append(kept, block)
-		} else {
-			changed = true
 		}
 	}
-
 	if len(kept) > slackBlocksLimit {
 		kept = kept[:slackBlocksLimit]
 		changed = true
 	}
-
 	return kept, changed
 }
 
+func fitSlackObjectList(items []any, maxItems, textLimit int, shouldFitText func(map[string]any) bool) ([]any, bool) {
+	changed := false
+	kept := make([]any, 0, len(items))
+	for _, raw := range items {
+		obj, ok := raw.(map[string]any)
+		if !ok {
+			kept = append(kept, raw)
+			continue
+		}
+		if shouldFitText != nil && !shouldFitText(obj) {
+			kept = append(kept, obj)
+			continue
+		}
+		valid, itemChanged := fitSlackTextObject(obj, textLimit)
+		changed = changed || itemChanged || !valid
+		if valid {
+			kept = append(kept, obj)
+		}
+	}
+	if len(kept) > maxItems {
+		kept = kept[:maxItems]
+		changed = true
+	}
+	return kept, changed
+}
+
+func isSlackContextTextElement(obj map[string]any) bool {
+	elemType, _ := obj["type"].(string)
+	_, hasTextKey := obj["text"]
+	return elemType == "mrkdwn" || elemType == "plain_text" || hasTextKey
+}
+
 func fitSlackBlock(block map[string]any) (keep bool, changed bool) {
-	blockType, _ := block["type"].(string)
-	switch blockType {
+	switch block["type"] {
 	case "header":
 		textObj, ok := block["text"].(map[string]any)
 		if !ok {
@@ -257,6 +311,14 @@ func fitSlackBlock(block map[string]any) (keep bool, changed bool) {
 		if !valid {
 			return false, true
 		}
+		if t, _ := textObj["type"].(string); t != "plain_text" {
+			textObj["type"] = "plain_text"
+			textChanged = true
+		}
+		if _, hasVerbatim := textObj["verbatim"]; hasVerbatim {
+			delete(textObj, "verbatim")
+			textChanged = true
+		}
 		return true, textChanged
 
 	case "section":
@@ -264,47 +326,23 @@ func fitSlackBlock(block map[string]any) (keep bool, changed bool) {
 		if rawText, exists := block["text"]; exists {
 			if textObj, ok := rawText.(map[string]any); ok {
 				valid, textChanged := fitSlackTextObject(textObj, slackSectionTextLimit)
-				if textChanged {
-					changed = true
-				}
+				changed = changed || textChanged || !valid
 				if valid {
 					hasValidText = true
 				} else {
 					delete(block, "text")
-					changed = true
 				}
-			} else if rawText == nil {
+			} else {
 				delete(block, "text")
 				changed = true
-			} else {
-				hasValidText = true
 			}
 		}
 
 		hasValidFields := false
 		if rawFields, exists := block["fields"]; exists {
 			if fields, ok := rawFields.([]any); ok {
-				keptFields := make([]any, 0, len(fields))
-				for _, rawField := range fields {
-					fieldObj, ok := rawField.(map[string]any)
-					if !ok {
-						keptFields = append(keptFields, rawField)
-						continue
-					}
-					valid, fieldChanged := fitSlackTextObject(fieldObj, slackSectionFieldTextLimit)
-					if fieldChanged {
-						changed = true
-					}
-					if valid {
-						keptFields = append(keptFields, fieldObj)
-					} else {
-						changed = true
-					}
-				}
-				if len(keptFields) > slackSectionFieldsLimit {
-					keptFields = keptFields[:slackSectionFieldsLimit]
-					changed = true
-				}
+				keptFields, fieldsChanged := fitSlackObjectList(fields, slackSectionFieldsLimit, slackSectionFieldTextLimit, nil)
+				changed = changed || fieldsChanged
 				if len(keptFields) == 0 {
 					delete(block, "fields")
 					changed = true
@@ -315,63 +353,27 @@ func fitSlackBlock(block map[string]any) (keep bool, changed bool) {
 					}
 					hasValidFields = true
 				}
-			} else if rawFields == nil {
+			} else {
 				delete(block, "fields")
 				changed = true
-			} else {
-				hasValidFields = true
 			}
 		}
-
-		if !hasValidText && !hasValidFields {
-			return false, true
-		}
-		return true, changed
+		return hasValidText || hasValidFields, changed || (!hasValidText && !hasValidFields)
 
 	case "context":
-		rawElements, exists := block["elements"]
-		if !exists {
+		elements, ok := block["elements"].([]any)
+		if !ok {
 			return false, true
 		}
-		elements, ok := rawElements.([]any)
-		if !ok {
-			return true, false
-		}
-		keptElements := make([]any, 0, len(elements))
-		for _, rawElem := range elements {
-			elemObj, ok := rawElem.(map[string]any)
-			if !ok {
-				keptElements = append(keptElements, rawElem)
-				continue
-			}
-			elemType, _ := elemObj["type"].(string)
-			_, hasTextKey := elemObj["text"]
-			if elemType == "mrkdwn" || elemType == "plain_text" || hasTextKey {
-				valid, elemChanged := fitSlackTextObject(elemObj, slackContextTextLimit)
-				if elemChanged {
-					changed = true
-				}
-				if valid {
-					keptElements = append(keptElements, elemObj)
-				} else {
-					changed = true
-				}
-			} else {
-				keptElements = append(keptElements, elemObj)
-			}
-		}
-		if len(keptElements) > slackContextElementsLimit {
-			keptElements = keptElements[:slackContextElementsLimit]
-			changed = true
-		}
+		keptElements, elemsChanged := fitSlackObjectList(elements, slackContextElementsLimit, slackContextTextLimit, isSlackContextTextElement)
 		if len(keptElements) == 0 {
 			return false, true
 		}
 		if len(keptElements) != len(elements) {
 			block["elements"] = keptElements
-			changed = true
+			elemsChanged = true
 		}
-		return true, changed
+		return true, elemsChanged
 
 	default:
 		return true, false
@@ -423,19 +425,18 @@ func truncateWebhookText(text string, limit int, marker string) (string, bool) {
 		return text, false
 	}
 	markerLen := utf8.RuneCountInString(marker)
-	if limit <= markerLen {
-		end := 0
-		for i := 0; i < limit && end < len(text); i++ {
-			_, size := utf8.DecodeRuneInString(text[end:])
-			end += size
-		}
-		return text[:end], true
+	keep := limit
+	appendMarker := limit > markerLen
+	if appendMarker {
+		keep = limit - markerLen
 	}
-	keep := limit - markerLen
 	end := 0
 	for i := 0; i < keep && end < len(text); i++ {
 		_, size := utf8.DecodeRuneInString(text[end:])
 		end += size
+	}
+	if !appendMarker {
+		return text[:end], true
 	}
 	trimmed := strings.TrimRight(text[:end], " \t\r\n,")
 	if trimmed == "" {

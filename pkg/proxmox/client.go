@@ -819,6 +819,7 @@ func (c *Client) requestWithRetryUsingClient(ctx context.Context, method, path s
 
 		guestFailureReason := guestAgentTerminalFailureReason(path, guestAgentFailureBody(resp.Status, body))
 		return nil, &apiResponseError{
+			guestConfigMissing:   resp.StatusCode == http.StatusInternalServerError && guestConfigMissing(path, guestAgentFailureBody(resp.Status, body)),
 			statusCode:           resp.StatusCode,
 			guestCommandRejected: resp.StatusCode == http.StatusInternalServerError && guestFailureReason != "",
 			guestFailureReason:   guestFailureReason,
@@ -3196,6 +3197,7 @@ type Disk struct {
 	Health          string `json:"health"` // PASSED, FAILED, UNKNOWN
 	Wearout         int    `json:"-"`      // SSD wear percentage (0-100, 100 is best, -1 when unavailable)
 	WearoutVerified bool   `json:"-"`      // True when Wearout comes from direct SMART endurance (e.g. ATA devstat / raw attribute)
+	WearoutSpent    bool   `json:"-"`      // True when a Wearout of 0 is proven although Type names only the link
 	Size            int64  `json:"size"`   // Size in bytes
 	RPM             int    `json:"rpm"`    // 0 for SSDs
 	Used            string `json:"used"`   // Filesystem or partition usage

@@ -1,6 +1,9 @@
 package fsfilters
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 var readOnlyFilesystemPatterns = []struct {
 	reason     string
@@ -79,6 +82,7 @@ var virtualFSTypes = map[string]bool{
 	"autofs":     true, // Systemd automount placeholders (issue #942)
 	"fdescfs":    true, // FreeBSD file descriptor filesystem
 	"devfs":      true, // FreeBSD device filesystem
+	"procfs":     true, // FreeBSD name for proc; jails mount it under their own root
 	"linprocfs":  true, // FreeBSD Linux proc compatibility layer
 	"linsysfs":   true, // FreeBSD Linux sys compatibility layer
 	"nullfs":     true, // FreeBSD loopback view of an existing directory tree
@@ -88,7 +92,7 @@ var virtualFSTypes = map[string]bool{
 // Do not treat generic "fuse" as remote: some FUSE filesystems such as
 // mergerfs are local user-space filesystems and should participate in host
 // disk usage and alerting just like ext4/xfs mounts.
-var networkFSPatterns = []string{"sshfs", "9p", "nfs", "cifs", "smb"}
+var networkFSPatterns = []string{"sshfs", "9p", "nfs", "cifs", "smb", "afpfs", "webdav"}
 
 // specialMountPrefixes are mountpoint prefixes that indicate system mounts.
 var specialMountPrefixes = []string{
@@ -377,14 +381,43 @@ func IsNonPhysicalDiskIODevice(name string) bool {
 	return false
 }
 
+var nvmeMultipathPathRE = regexp.MustCompile(`^(nvme\d+)c\d+(n\d+)$`)
+
+// NVMeMultipathDisk returns the disk that a native NVMe multipath path belongs
+// to: nvme0n1 for nvme0c0n1. The kernel lists such a path in /sys/block and
+// /proc/diskstats for every drive that supports multiple controllers, even
+// with only one, but it has no /dev node and is not a second disk.
+func NVMeMultipathDisk(name string) (string, bool) {
+	match := nvmeMultipathPathRE.FindStringSubmatch(name)
+	if match == nil {
+		return "", false
+	}
+	return match[1] + match[2], true
+}
+
+// emmcHardwarePartitionRe matches the boot, RPMB and general purpose areas of
+// an eMMC chip, which the kernel lists next to the chip's own mmcblkN device.
+var emmcHardwarePartitionRe = regexp.MustCompile(`^mmcblk\d+(?:boot\d+|rpmb|gp\d+)$`)
+
+// IsEMMCHardwarePartition reports whether a block-device name (with or without
+// the /dev/ prefix) is an area of an eMMC chip rather than a disk of its own.
+func IsEMMCHardwarePartition(name string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(name))
+	return emmcHardwarePartitionRe.MatchString(strings.TrimPrefix(trimmed, "/dev/"))
+}
+
 // IsVirtualBlockDevice reports whether a block-device name (with or without
 // the /dev/ prefix) cannot provide SMART data or meaningful physical-disk
-// metrics. This includes virtual/pseudo devices and optical drives.
+// metrics. This includes virtual/pseudo devices, optical drives and the
+// hardware partitions of an eMMC chip.
 func IsVirtualBlockDevice(name string) bool {
 	trimmed := strings.ToLower(strings.TrimSpace(name))
 	trimmed = strings.TrimPrefix(trimmed, "/dev/")
 	if trimmed == "" {
 		return false
+	}
+	if IsEMMCHardwarePartition(trimmed) {
+		return true
 	}
 	for _, prefix := range virtualBlockDevicePrefixes {
 		if strings.HasPrefix(trimmed, prefix) {

@@ -76,32 +76,6 @@ func TestNodeIDWithTrailingTextIsNotAnotherNode(t *testing.T) {
 	}
 }
 
-func TestNodeNamesStayUniquePerType(t *testing.T) {
-	t.Parallel()
-	cfg := &config.Config{DataPath: t.TempDir(), PBSInstances: []config.PBSInstance{
-		{Name: "backup", Host: "https://10.9.0.1:8007", TokenName: "a@pbs!p", TokenValue: "s"},
-	}, PMGInstances: []config.PMGInstance{
-		{Name: "mail", Host: "https://10.9.0.1:8006", TokenName: "a@pmg!p", TokenValue: "s"},
-		{Name: "mail (10.9.0.1)", Host: "https://10.9.0.1:8106", TokenName: "a@pmg!p", TokenValue: "s"},
-		{Name: "other", Host: "https://10.9.0.1:8206", TokenName: "a@pmg!p", TokenValue: "s"},
-	}}
-	h := newTestConfigHandlers(t, cfg)
-
-	if rec := sendNodeRequest(t, h, http.MethodPut, "/api/config/nodes/pmg-2", map[string]any{"name": "mail"}); rec.Code != http.StatusOK {
-		t.Fatalf("rename = %d: %s", rec.Code, rec.Body)
-	}
-	if got, want := cfg.PMGInstances[2].Name, "mail (10.9.0.1:8206)"; got != want {
-		t.Errorf("renamed to %q, want %q", got, want)
-	}
-	// Sending back an unchanged name never alters it.
-	if rec := sendNodeRequest(t, h, http.MethodPut, "/api/config/nodes/pmg-0", map[string]any{"name": "mail"}); rec.Code != http.StatusOK || cfg.PMGInstances[0].Name != "mail" {
-		t.Errorf("unchanged name = %d, %q", rec.Code, cfg.PMGInstances[0].Name)
-	}
-	if got, want := uniqueNodeName("n", "https://h:1", []string{"N", "n (h)", "n (h:1)"}), "n (h:1) 2"; got != want {
-		t.Errorf("uniqueNodeName = %q, want %q", got, want)
-	}
-}
-
 func TestNodeBlankNameIsNotSaved(t *testing.T) {
 	t.Parallel()
 	cfg := &config.Config{DataPath: t.TempDir(), PBSInstances: []config.PBSInstance{

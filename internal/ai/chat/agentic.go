@@ -1033,7 +1033,7 @@ func (a *AgenticLoop) executeWithTools(ctx context.Context, sessionID string, me
 				textOnlySafetyBrake = len(req.Tools) == 0
 				if !textOnlySafetyBrake {
 					if investigationProposalPrompt != "" && providerToolIsAdvertised(req.Tools, agentcapabilities.PatrolProposeActionToolName) {
-						req.System += investigationFinalDecisionSystemNote + investigationProposalPrompt
+						req.System += investigationFinalDecisionSystemNote + investigationProposalPrompt + investigationConclusionFieldsNote
 					} else {
 						req.System += investigationFinalConclusionSystemNote
 					}
@@ -1433,6 +1433,16 @@ func (a *AgenticLoop) executeWithTools(ctx context.Context, sessionID string, me
 				Err(err).
 				Str("session_id", sessionID).
 				Msg("[AgenticLoop] Provider error")
+			// The user has read this part, so the chat keeps it. Its tool calls
+			// never ran and are left out.
+			if partial := cleanToolCallArtifacts(contentBuilder.String()); strings.TrimSpace(partial) != "" && !a.currentExecutionProfile().NonInteractive() {
+				resultMessages = append(resultMessages, Message{
+					ID:        uuid.New().String(),
+					Role:      "assistant",
+					Content:   partial,
+					Timestamp: time.Now(),
+				})
+			}
 			return resultMessages, fmt.Errorf("provider error: %w", err)
 		}
 		a.totalModelTurns++
@@ -1604,10 +1614,10 @@ func (a *AgenticLoop) executeWithTools(ctx context.Context, sessionID string, me
 			if prompt := investigationProposalPrompt; prompt != "" &&
 				isPatrolInvestigationExecution(a.currentExecutionProfile()) &&
 				!investigationProposalAsked && !suppressLeakedToolContent &&
-				!investigationRecordedDecision(resultMessages) && turn+1 < maxTurns {
+				!a.executor.InvestigationDecisionRecorded() && turn+1 < maxTurns {
 				investigationProposalAsked = true
 				investigationProposalPending = true
-				providerMessages = append(providerMessages, providers.Message{Role: "user", Content: investigationProposalQuestionPrefix + prompt})
+				providerMessages = append(providerMessages, providers.Message{Role: "user", Content: investigationProposalQuestionPrefix + prompt + investigationConclusionFieldsNote})
 				turn++
 				continue
 			}
@@ -2021,20 +2031,6 @@ func (a *AgenticLoop) executeWithTools(ctx context.Context, sessionID string, me
 	return a.ensureFinalTextResponseAt(ctx, sessionID, resultMessages, providerMessages, callback, runStartedAt)
 }
 
-// investigationRecordedDecision reports whether an investigation already
-// proposed an action or recorded its conclusion through a tool.
-func investigationRecordedDecision(messages []Message) bool {
-	for _, msg := range messages {
-		for _, tc := range msg.ToolCalls {
-			switch strings.TrimSpace(tc.Name) {
-			case agentcapabilities.PatrolProposeActionToolName, agentcapabilities.PatrolConcludeInvestigationToolName:
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // applyInvestigationProposalDecisionRequest narrows an investigation turn to
 // the proposal and conclusion tools, for the one turn that answers
 // investigationProposalPrompt. It keeps the investigation's system prompt.
@@ -2064,3 +2060,6 @@ const investigationProposalQuestionPrefix = "Before you finish: you have not pro
 // investigationFinalDecisionSystemNote opens the final-turn note when the
 // final turn offers a proposal; investigationProposalPrompt follows it.
 const investigationFinalDecisionSystemNote = "\nThis is the investigation's final turn. Do not gather more evidence; use only the evidence already collected. "
+
+// investigationConclusionFieldsNote reminds models to include reason and handoff_reason when concluding without a fix.
+const investigationConclusionFieldsNote = " When concluding with needs_attention or cannot_fix, include reason and set handoff_reason to human_decision, missing_evidence, or unsupported_remediation."

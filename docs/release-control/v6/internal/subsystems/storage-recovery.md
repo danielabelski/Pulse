@@ -67,6 +67,23 @@ always stays visible, so old storage and backup readings never pass as current.
 
 `internal/api/licensing_handlers.go` activates signed `companion_trial` grants through existing encrypted `license_v6.enc` persistence without changing backup polling, recovery storage, or recovery exports. Covered by `pkg/licensing/companion_trial_test.go` and `internal/api/license_handlers_test.go`.
 
+### Retention keeps a backup its server still lists (1 January 2027)
+
+The 90-day cleanup leaves a PVE or PBS backup file in place, whatever its age,
+while reads of its connection within the last 90 days confirm it: either a
+complete read, which also removes what it no longer lists, or a partial read
+when the point itself was written in that time. Polling writes only changed
+points, so a pruned one would otherwise stay away until a restart. Task records,
+snapshots, other providers and connections that are no longer read keep the
+plain 90-day limit. Proof: `internal/recovery/store/retention_test.go`.
+
+### Activity series cover the caller's local days (1 January 2027)
+
+Recovery series group points by the caller's local day, so the first and last
+bucket come from the requested window moved by the same offset. The stored and
+in-memory builders agree. Proof: `internal/recovery/store/store_series_test.go`
+and `internal/api/recovery_series_window_test.go`.
+
 ### Indexed recovery point history
 
 Each subject can have many retained backups and a few frequently updated
@@ -432,6 +449,17 @@ Desktop/narrow actual Backups proof includes both views and source-bound pixels.
 The default Coverage order follows the verdict above the table: unprotected,
 attention, unknown, checking, protected, then excluded. Posture meanings, policy,
 filters and counts do not change. `proxmoxBackupRecoveryModel.test.ts` pins it.
+
+### Coverage holds its order while a row is open
+
+While a workload row is open, accepted posture, backup and inventory frames
+update rows in place and keep the order the row was opened in; workloads first
+listed meanwhile follow at the end in sorted order. Choosing another sort, filter
+or search applies its full order at once. After the row closes, the next accepted
+frame sorts again. If an update moves an opened row the reader could see, such as
+when the health summary above it grows, the page scrolls by the same distance.
+Posture meanings, filters, counts and read cadence do not change.
+`ProxmoxBackupsTable.test.tsx` covers a list longer than the drawn window.
 
 ### Coverage retains owned focus when live posture sorting moves a row
 
@@ -1709,6 +1737,9 @@ retained health, provider explanation or policy is published, while independent
 restore evidence remains inspectable. Explicit null Go collections normalise to
 empty lists; missing collections do not. Extra fields remain compatible.
 
+A posture page past the end is empty however large its number is, including when coverage exclusions are
+filtered in memory. Proof: `TestStore_ListProtectionPosturesWithCoverageExclusions`.
+
 The registered `protectionPostureResponse.test.ts`, `useProtectionPostures.test.ts`
 and consuming `ProxmoxBackupsTable.test.tsx` cover shape, ambiguity, whole-read
 withdrawal and recovery. The client does not recompute server posture, infer a
@@ -2578,7 +2609,8 @@ The physical-disks surface consumes every page in the server-declared unified
 resource result, scopes same-named Proxmox nodes by instance, and never hides a
 disk behind a client-side page ceiling. Search includes vendor, WWN, transport,
 instance, controller, and member target. Explicit `0%` life remaining is a
-known critical value for SSD/NVMe media; absent or negative wearout remains the
+known critical value for SSD/NVMe media, and for any disk the server marks
+`wearoutSpent`; absent or negative wearout remains the
 neutral unknown state.
 The shared `internal/api/resourceapi/resources.go` registry builder may repair
 availability-check identity by replaying authoritative supplemental records.
@@ -2641,7 +2673,8 @@ metric target resolution.
 
 The Physical Disks surface reads wearout through the same evidence boundary the
 server applies. `-1` is unreported and renders as a muted placeholder, a `0`
-from an endurance-reporting device is a spent disk and renders critical, and a
+from an endurance-reporting device, or one marked `wearoutSpent`, is a spent disk
+and renders critical, and a
 `0` from a rotational or untyped disk is absence rather than a fault.
 
 An external availability probe that stops reporting contributes only
@@ -5669,6 +5702,9 @@ alert TTL cleanup. It still writes `alerts.json` through the existing
 and snapshot alert settings under the same replace-what-was-sent rule as every
 other key. `internal/api/alerting/alerts_test.go` pins the handler.
 
+External watchdog saves in the same package also run one at a time. The stored
+file and its format are unchanged.
+
 ### Container diagnostics shares private bootstrap transport (1 October 2026)
 
 Recovery-adjacent diagnostics now reuse the canonical complete installer
@@ -6982,6 +7018,14 @@ When an upserted recovery point changes subject identity, posture refresh must
 include both the previously persisted subject key and the new subject key so
 obsolete materialized posture rows are removed rather than surviving an
 identity correction.
+
+A posture refresh reads provider observations and recovery points and stores the
+result one batch at a time under one lock, so overlapping polls never replace a
+posture with one built from older evidence. When retained points still name a
+guest under a retired subject key, the posture under its current key is the one
+kept, and the duplicate never fails the batch. Proof:
+`TestStoreProtectionPostureKeepsNewerConcurrentRefresh` and
+`TestStoreProtectionPosturePrefersCurrentKeyOverRetiredOne`.
 
 `GET /api/recovery/postures` is the bounded read boundary for one resource,
 resource-table batches, state-filtered attention lists, policy, evaluation
@@ -8879,6 +8923,15 @@ Browser-facing storage/recovery surfaces must also treat
 public-demo bootstrap signal instead of inferring demo posture from headers,
 `/api/health`, or hostname heuristics.
 
+A lease refresh that finishes after the license was removed or replaced is
+dropped. This changes no backup, restore or recovery-token route.
+
+Opening a recovery session reads the login name under the config lock. Who may
+open one is unchanged.
+
+Setup opened with a recovery session can still replace the saved login. Only
+first-run setup refuses when another request has just saved one.
+
 ### Adjacent Proxmox registration authorization neutrality
 
 The shared `internal/api/configapi/config_setup_handlers.go` Proxmox registration fix is
@@ -10719,6 +10772,9 @@ Apprise enabled/configured status (failing closed to `unavailable` when
 configuration is held unreadable). No storage, backup, or recovery persistence
 or read/write path changes.
 
+The notification settings writes in that file read the request body before they
+take their lock. What they store, and in which order, is unchanged.
+
 ### Agent install command optional `agentUrl` override boundary (21 November 2026)
 
 `handleAgentInstallCommand` in `internal/api/configapi/config_setup_handlers.go`
@@ -11522,6 +11578,78 @@ Persisted recovery-store schemas, checkpoints, and backup recovery posture are u
 Proof: `TestHandleExportAICostHistoryPricesEventsAtEventTimestamp`,
 `TestAdaptPatrolTurnUsagesPreservesResponseModel`.
 
+### Override migration waits for a settings save (1 January 2027)
+
+Alert settings saved by a person, a connection edit or an import are no longer
+undone by the background override migration, which now takes the alert manager's
+edit lock or waits for the next round. Stored settings keep their form.
+
+### AI settings saved while a provider answers (1 January 2027)
+
+A settings save that asks a provider about its models applies only what it
+changed to the settings stored when the answer arrives. Settings, sign-ins and
+usage saved meanwhile stay. Proof:
+`TestAISettingsSaveKeepsSettingsSavedWhileAProviderAnswered`.
+
+### Availability checks keep every change (1 January 2027)
+
+Adding, editing and removing an availability check, and replacing the token of a
+push check, load, change and save the list under one lock, as does the
+background migration of availability links. An edit starts over when its check
+changed meanwhile. Proof: `TestConcurrentAvailabilityEditsAreAllSaved` and
+`TestAvailabilityLinkMigrationKeepsACheckSavedMeanwhile`.
+
+### Metadata patches keep each other's fields (1 January 2027)
+
+Two patches of one guest, container or host at the same time both take effect:
+each reads the stored entry and saves it in one turn. Proof:
+`TestConcurrentMetadataPatchesKeepEachOthersFields`.
+
+### Relay settings saves take turns (1 January 2027)
+
+Every writer of the relay settings loads and saves them under one lock, and a
+settings save holds another until the client it restarts is running. A revoked
+companion token stays revoked and only one relay client remains. Proof:
+`TestRevokedCompanionTokenStaysRevokedDuringOtherRelaySaves` and
+`TestConcurrentRelaySavesLeaveOneClientToStop`.
+
+### Agent deployments that finish while somebody acts on them (1 January 2027)
+
+Cancelling a deployment that has just finished leaves it finished, one retry of
+a deployment runs at a time, and the event stream of a deployment that finished
+while the page connected ends. Proof: `TestCancelLeavesAJobThatJustFinished`,
+`TestOnlyOneRetryOfAJobRunsAtATime` and
+`TestDeployEventsEndWhenTheJobFinishesBeforeTheyStart`.
+
+### A reloaded monitor keeps push, analysis and license (1 January 2027)
+
+Every reload builds a new monitor. It now gets the mobile push, the AI analysis
+of alerts and the license check that the first one got at startup, and request
+handlers read the current monitor under its lock. Proof:
+`TestReloadedMonitorKeepsPushAnalysisAndLicense` and
+`TestMonitorReadersDoNotRaceWithAReload`.
+
+### Connection readers copy the saved list (1 January 2027)
+
+The connection health pass and the lookup of a cluster member's address read the
+configured connections under the configuration lock, so a save at that moment
+cannot hand them a half-written entry. Proof:
+`TestConnectionReadersDoNotRaceWithASave`.
+
+### Diagnostics outlive the caller that started them (1 January 2027)
+
+One diagnostics run is shared by everyone who asks within its cache time. It no
+longer ends when the caller that started it leaves, so a closed page does not
+record reachable connections as failed for the next one. The run keeps its own
+30 second limit. Proof: `TestDiagnosticsOutliveTheCallerThatStartedThem`.
+
+### Assistant streams end with their handler (1 January 2027)
+
+The keepalive and progress writers of an Assistant stream end before its request
+handler returns. A write after that reaches a response the server has already
+recycled and can stop the whole process. Proof:
+`TestAssistantStreamsWriteNothingAfterTheyEnd`.
+
 ### Guest agent readings choice in saved connections (29 December 2026)
 
 `disableGuestAgentReads` is an optional boolean inside `nodes.enc`
@@ -11550,3 +11678,11 @@ Proof: `TestNotificationQueueHandlers_UnknownAndSettledRows`, `TestTestWebhookRe
 in a submitted availability check. Saved checks load as before.
 Recovery stores, backup archives and restore paths are unchanged.
 Proof: `TestAvailabilityRequestsRefuseNegativeDurations`.
+
+### Kubernetes backups keep one record from start to finish (1 January 2027)
+
+`internal/recovery/mapper/kubernetes/mapper.go` names a VolumeSnapshot or Velero backup by its UID
+and no longer by its times, which change while it runs, so the finished record replaces the running
+one. Velero's waiting, finalizing and failed-validation phases map to running, warning and failed.
+Agents before this release never sent these records, so none needs a new name.
+Proof: `TestStore_VeleroBackupFinishesItsRunningRecord`, `TestMapVeleroPhaseCoversEveryPhase`.

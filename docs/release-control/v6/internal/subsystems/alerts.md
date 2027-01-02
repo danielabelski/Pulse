@@ -15,6 +15,10 @@
 
 ## Purpose
 
+### Backups of guests on ignored Proxmox nodes (1 January 2027)
+
+`BackupInventoryScope.IgnoredPVEGuest` reports a guest on a node its connection ignores. Its backups on shared storage raise no backup-age or orphaned-backup alert. Backups of a guest that really was removed still do. Saved backup history is kept and counts again once the node is monitored.
+
 ### Overview alert rows keep the reason and Acknowledge in view (27 December 2026)
 
 `AlertOverviewAlertCard.tsx` shows the short reason and Acknowledge on the row,
@@ -534,6 +538,10 @@ concurrent reads/writes. Connected primary, backup and retired-JSON loads compac
 without rewriting the recovery files or changing their retirement state. JSON
 recovery and event-log authority remain unchanged. Array-capacity evidence is not
 whole-process RSS or attribution of a reported installation's memory growth.
+
+Clearing the history waits for a save in progress before it removes the
+files, so that save cannot put the cleared rows back
+(`history_clear_save_test.go`).
 
 
 ### Webhook list changes share the editor's acknowledged writer
@@ -1322,7 +1330,9 @@ two distinct absent states and one real zero: `-1` is the canonical unreported
 sentinel, and `0` is genuine evidence only from a device that reports endurance
 at all. Rotational disks never do, so a `0` from one is absence. Alert
 evaluation must gate on `storagehealth.WearoutReported` rather than carrying its
-own inline boundary. A wearout arm keyed on `> 0` silently exempts the single
+own inline boundary. A linked agent can replace `ssd` with a type that names only
+the link (`sata`, `sas`), so `WearoutSpent` on the disk also counts as proof of a
+`0`. A wearout arm keyed on `> 0` silently exempts the single
 worst reading a disk can publish, which let a spent SSD read critical on the
 Physical Disks surface while raising no alert at all.
 
@@ -3647,6 +3657,14 @@ alert that came back and then turned critical stayed unseen. It now decides on
 each reading. A value further away, or a critical one after a warning, is raised
 at once. Proof: `internal/alerts/returning_alert_test.go`.
 
+### A raised trigger is judged by the current reading
+
+Between the trigger and the clear level an open usage alert keeps the value of its last
+breach. `reevaluateActiveAlertsLocked` compares a raised trigger with the live reading in
+`MetricStatus` instead, so an alert at 88% closes when the trigger moves from 90% to 92%.
+A save that leaves the trigger alone, or lowers it, still uses the last breach and does
+not end the hold. Proof: `TestDiskAlertClosesOnceUsageIsBack`.
+
 ### A restart does not send alerts again (24 December 2026)
 
 Ten seconds after a restore, `scheduleRestoredCriticalAlert` announces a restored
@@ -3717,7 +3735,9 @@ server raises its open problems again under the new name.
 or PMG server raises about itself it is the exact resource ID, because a datastore resource can
 have an ID such as `pbs-f611797ee465f279`. For a PBS datastore it is the server's ID in
 `Alert.Instance`. For a PVE node, guest, storage or disk it is `Alert.Instance`, which holds the
-connection's name or its cluster's. Package, requested and provider incident alerts have their
+connection's name or its cluster's. A Ceph pool read by a host agent holds the agent's hostname
+there instead, so a pool alert counts as PVE's only when its `cephSource` metadata says
+`proxmox-api`; one saved before that key existed stays open. Package, requested and provider incident alerts have their
 own owners and are left alone, as is anything read from another platform.
 
 Only PVE and PBS polls check the age of backups. A backup-age alert about a backup read from
@@ -3753,7 +3773,9 @@ A recreated container has a new runtime ID and so its own alerts. `CheckDockerHo
 closes what is gone before it evaluates what is there, so the last message about
 the container is the current one. When the new container still has the same
 health, state or pending update problem, the old alert closes with the
-`container_recreated` resolution instead of as a recovery.
+`container_recreated` resolution instead of as a recovery. The same goes for a
+pending update when the new container's image could not be checked yet. An image
+that is now pinned to a digest or built locally closes it as a recovery.
 
 A pending update belongs to the container's name and image
 (`dockerUpdateTrackingContainerKey`), not to its ID, so recreating it does not
@@ -5279,6 +5301,10 @@ That same ownership also governs acknowledgement and manual-clear cleanup.
 Clearing an alert through the canonical alerts runtime must remove both legacy
 public-id tracking and canonical-state acknowledgement records so old aliases
 cannot keep an alert acknowledged after the canonical alert has been removed.
+
+The analysis callback for an offline Docker host gets a copy made under the
+manager lock, because the alert is already listed and can be acknowledged at
+that moment (`docker_offline_callback_test.go`).
 
 ### Operational Trust writable lifecycle
 
@@ -7335,6 +7361,17 @@ Proof: `useNotificationDeliveryHealth.test.tsx`.
 - Removed duplicate `ThresholdConfig`/pointer-cloning helpers in `internal/alerts/config_runtime.go` in favor of `alertconfig.ThresholdConfig.Clone()`, `BackupAlertConfig.Clone()`, and generic `clonePtr`/`copyPtr`, and consolidated `applyGlobalOfflineSettingsLocked` into a single pass over `m.activeAlerts` (net `-25` production Go lines).
 - Verified by `TestInterruptAllRuns`, `TestGlobalDisableBetweenPollsInterruptsPendingActivationAndRecoveryRuns`, `TestDiskHealthWearoutGapInterruptsRecoveryConfirmations`, `TestUnifiedProviderIncidentMissingResourceRestartsRecoveryRun`, `TestDockerMuteAndRemovalClearIntentPending`, and the full `internal/alerts/...` `-race` suite.
 
+Metric evaluation checks the global setting again once it holds the manager
+lock, as lifecycle and stateful evaluation do. A reading that was being
+evaluated when alerts were turned off therefore opens no alert
+(`disable_during_evaluation_test.go`).
+
+The hourly tracking cleanup also drops what the reducer remembers about closed
+incidents (`reducer.State.PruneClosed`): acknowledgements after 24 hours, and
+resolved occurrences once they are older than the 30-day history, so the same
+occurrence can still reopen its history row
+(`reducer_record_retention_test.go`).
+
 ### The Alerts page holds Actions (23 December 2026)
 
 `pages/Alerts.tsx` lists Actions beside Overview and History and draws its
@@ -7536,6 +7573,17 @@ Proof: `TestInstallerCopiesDoNotFollowPlantedLinks`,
 that Patrol's rounds use the same one. When an alert opens or clears is unchanged.
 Proof: `internal/ai/patrol_rounds_test.go`.
 
+### Override migration waits for a settings save (1 January 2027)
+
+Each inventory round moves alert overrides to the key of a recreated container
+and saves the whole configuration. It now leaves that for the next round while
+somebody saves or activates alert settings, edits a connection or imports a
+backup, and those wait for a migration that has begun, so neither saves the
+settings from before the other's change. `LockConfigEdits` is taken before every
+other lock of the alert manager and held through the save. Proof:
+`TestAlertIdentityMigrationLeavesASettingsSaveAlone` and
+`TestAlertConfigChangesHoldTheEditLockUntilSaved`.
+
 ### Unread guests, override-only backup ages and quarantine growth (30 December 2026)
 
 - A guest whose status is `unknown` keeps its open CPU, memory and disk alerts. Its pending
@@ -7552,3 +7600,19 @@ Proof: `internal/ai/patrol_rounds_test.go`.
 Proof: `internal/alerts/silent_recovery_test.go`, `TestBackupAlertFromOverrideAlone`,
 `TestLoadAlertConfigWithoutActivationStateStaysActive`,
 `TestLoadAlertConfigKeepsChosenGuestIOThresholds`.
+
+### A Podman job that ends at once counts as finished (1 January 2027)
+
+Podman notes a start only after its start command returns, so an instant job can finish, on paper,
+before it started. `internal/alerts/docker.go` allows five seconds of that, and such a job no longer
+alerts as stopped. A Docker report without containers holds their open alerts as an awaited host
+does. No alert type or threshold is added.
+Proof: `TestDockerContainerStateLeavesInstantPodmanJobsAlone`,
+`TestApplyDockerReportWithoutInventoryHoldsContainerAlerts`.
+
+### A false bad-sector alert closes once the agent is updated (1 January 2027)
+
+An updated agent leaves out the uncorrectable count of a drive that uses that attribute for
+something else. `hostSMARTRiskReasonObserved` in `internal/alerts/host.go` takes power-on hours from
+the same table as proof that the drive was read, so the alert raised for it closes. No alert type or
+threshold changes. Proof: `TestCheckHostClosesFalseUncorrectableAlertAfterAgentUpdate`.

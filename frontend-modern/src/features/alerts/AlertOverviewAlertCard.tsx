@@ -1,4 +1,4 @@
-import { Show, createMemo, onCleanup } from 'solid-js';
+import { Show, createMemo, createUniqueId, onCleanup } from 'solid-js';
 import { A } from '@solidjs/router';
 import BellOffIcon from 'lucide-solid/icons/bell-off';
 import ChevronRightIcon from 'lucide-solid/icons/chevron-right';
@@ -316,7 +316,8 @@ export function AlertOverviewAlertCard(props: AlertOverviewAlertCardProps) {
   const hasMetaLine = () =>
     Boolean(extraAlertLevel()) || Boolean(deliveryStatusLine()) || Boolean(snoozedUntil());
   const timelineOpen = () => props.timelineState.expandedIncidents().has(alertKey());
-  const detailsId = () => `alert-${alertKey()}-more`;
+  // An alert id can contain spaces, which aria-controls reads as a list of ids.
+  const detailsId = createUniqueId();
   const snoozeAction = () => (
     <Show when={!props.alert.acknowledged || snoozed()}>
       <AlertSnoozeAction
@@ -506,6 +507,14 @@ export function AlertOverviewAlertCard(props: AlertOverviewAlertCardProps) {
     return undefined;
   };
 
+  const isProxmoxReplicationAlert = () =>
+    (props.alert.type === 'replication-failed' || props.alert.type === 'replication-late') &&
+    platformLink() === buildProxmoxPath();
+  const replicationJobId = () => {
+    const raw = props.alert.metadata?.replicationJobId;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+  };
+
   const isOpen = () => moreOpen() || timelineOpen();
   const toggleOpen = () => {
     if (!isOpen()) {
@@ -538,6 +547,7 @@ export function AlertOverviewAlertCard(props: AlertOverviewAlertCardProps) {
   return (
     <div
       id={`alert-${alertKey()}`}
+      data-alert-row={props.alert.acknowledged ? 'acknowledged' : 'open'}
       class={`@container/alert ${alertCardPresentation().cardClassName}`}
     >
       <div
@@ -549,7 +559,7 @@ export function AlertOverviewAlertCard(props: AlertOverviewAlertCardProps) {
           type="button"
           class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted after:absolute after:inset-0 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500"
           aria-expanded={isOpen()}
-          aria-controls={isOpen() ? detailsId() : undefined}
+          aria-controls={isOpen() ? detailsId : undefined}
           aria-label={`${getAlertOverviewMoreActionsLabel(isOpen())}: ${props.alert.resourceName}, ${alertTypeDisplayLabel(props.alert.type)}`}
           onClick={toggleOpen}
         >
@@ -699,6 +709,7 @@ export function AlertOverviewAlertCard(props: AlertOverviewAlertCardProps) {
               type="button"
               class={`relative z-1 shrink-0 ${getAlertOverviewPrimaryActionClass(props.alert.acknowledged)}`}
               {...acknowledgement}
+              data-alert-acknowledge=""
               onClick={async (e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -733,7 +744,7 @@ export function AlertOverviewAlertCard(props: AlertOverviewAlertCardProps) {
         )}
       </Show>
       <Show when={isOpen()}>
-        <div id={detailsId()} class="border-t border-border bg-surface-alt px-3 py-3 sm:pl-12">
+        <div id={detailsId} class="border-t border-border bg-surface-alt px-3 py-3 sm:pl-12">
           {/* The open row shows its reason in full, so only what that leaves out is here. */}
           <Show when={!systemAlertType() && !condition() && !metricPresentation()}>
             <p class="text-xs text-muted">{alertTypeDisplayLabel(props.alert.type)}</p>
@@ -840,6 +851,21 @@ export function AlertOverviewAlertCard(props: AlertOverviewAlertCardProps) {
               </A>{' '}
               to inspect stalled writes and server storage guidance.
             </p>
+          </Show>
+          <Show when={isProxmoxReplicationAlert()}>
+            <div class="mt-1 flex flex-wrap items-center gap-x-1 gap-y-0.5 text-xs text-muted">
+              <A
+                href={buildProxmoxPath('replication')}
+                class={`${RECOVERY_LINK_CLASS} inline-flex min-h-11 items-center sm:min-h-0`}
+              >
+                Open Proxmox Replication
+              </A>
+              <span>
+                {replicationJobId()
+                  ? `to inspect job ${replicationJobId()}, its schedule, and sync history.`
+                  : 'to inspect replication schedules, routes, and sync history.'}
+              </span>
+            </div>
           </Show>
           <Show when={hasMetaLine()}>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5">

@@ -7,7 +7,6 @@ import {
   createEffect,
   createMemo,
   createSignal,
-  lazy,
   onCleanup,
 } from 'solid-js';
 import type { Component, JSX } from 'solid-js';
@@ -113,6 +112,7 @@ import {
 } from '@/features/firstSystem/optionalPages';
 import { PreviewTag } from '@/components/FeatureRelease';
 import { isFeatureAvailable } from '@/utils/featureReleases';
+import { lazy } from '@/utils/lazyView';
 
 // Few installs have an extra to offer, so the rest never download this.
 const NextAddition = lazy(() =>
@@ -1181,7 +1181,13 @@ export function AppLayout(props: AppLayoutProps) {
               </Suspense>
             </ErrorBoundary>
           </Show>
-          <Suspense fallback={<div class="p-6 text-sm text-muted">Loading view...</div>}>
+          <Suspense
+            fallback={
+              <div role="status" class="p-6 text-sm text-muted">
+                Loading view...
+              </div>
+            }
+          >
             {props.children}
           </Suspense>
         </div>

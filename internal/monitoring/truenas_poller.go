@@ -343,7 +343,7 @@ func (p *TrueNASPoller) syncConnectionsWithLogger(logger *zerolog.Logger) {
 				SkipReplication:    !instance.MonitorReplication,
 			})
 			if err != nil {
-				now := time.Now().UTC()
+				now := time.Now()
 				p.recordConnectionFailureLocked(orgID, connID, instance, err, now)
 				delete(p.cachedRecordsByOrg[orgID], connID)
 				if existingProvider != nil {
@@ -357,7 +357,7 @@ func (p *TrueNASPoller) syncConnectionsWithLogger(logger *zerolog.Logger) {
 
 			p.providersByOrg[orgID][connID] = truenas.NewLiveProviderForConnection(&truenas.APIFetcher{Client: client}, connID)
 			if status := p.statusByOrg[orgID][connID]; status != nil && !status.nextPollAt.IsZero() {
-				status.nextPollAt = time.Now().UTC()
+				status.nextPollAt = time.Now()
 			}
 		}
 	}
@@ -513,7 +513,7 @@ func (p *TrueNASPoller) pollAll(ctx context.Context) {
 		provider *truenas.Provider
 	}
 	entries := make([]providerEntry, 0)
-	now := time.Now().UTC()
+	now := time.Now()
 	for orgID, providers := range p.providersByOrg {
 		for id, provider := range providers {
 			if provider == nil {
@@ -558,11 +558,13 @@ func (p *TrueNASPoller) pollAll(ctx context.Context) {
 			break
 		}
 
-		start := time.Now().UTC()
+		// Not UTC(): that drops the monotonic reading, and the next poll would
+		// then wait out the difference whenever the system clock is set back.
+		start := time.Now()
 		pollCtx, cancel := context.WithTimeout(ctx, trueNASPollTimeout())
 		err := entry.provider.Refresh(pollCtx)
 		cancel()
-		end := time.Now().UTC()
+		end := time.Now()
 		if errors.Is(ctx.Err(), context.Canceled) {
 			break
 		}
@@ -706,8 +708,8 @@ func (p *TrueNASPoller) cloneRuntimeStatusLocked(orgID string, connID string) *t
 		return nil
 	}
 	return &trueNASConnectionRuntimeSnapshot{
-		LastAttemptAt:       timePointerIfSet(status.lastAttemptAt),
-		LastSuccessAt:       timePointerIfSet(status.lastSuccessAt),
+		LastAttemptAt:       timePointerIfSet(status.lastAttemptAt.UTC()),
+		LastSuccessAt:       timePointerIfSet(status.lastSuccessAt.UTC()),
 		ConsecutiveFailures: status.consecutiveFailures,
 		LastError:           cloneTrueNASConnectionPollError(status.lastError),
 		Observed:            cloneTrueNASObservedSummary(status.observed),
@@ -1286,7 +1288,7 @@ func (p *TrueNASPoller) SupplementalInventoryReadyAt(_ *Monitor, orgID string) (
 			return time.Time{}, false
 		}
 		if status.lastAttemptAt.After(watermark) {
-			watermark = status.lastAttemptAt
+			watermark = status.lastAttemptAt.UTC()
 		}
 	}
 
@@ -1421,6 +1423,10 @@ func cloneTrueNASConnectionConfigMap(
 	return out
 }
 
+// truenasAppRestartStartTimeout bounds the start half of a restart, which runs
+// on after the caller's own deadline so that the app is not left stopped.
+const truenasAppRestartStartTimeout = time.Minute
+
 // ControlApp executes a canonical TrueNAS app action for one tenant-scoped
 // API-backed app-container resource and refreshes the cached records afterward.
 func (p *TrueNASPoller) ControlApp(ctx context.Context, orgID, host, appID, action string) (*truenas.App, error) {
@@ -1453,9 +1459,16 @@ func (p *TrueNASPoller) ControlApp(ctx context.Context, orgID, host, appID, acti
 		nextSnapshot, err = entry.provider.ControlApp(ctx, trueNASAppCanonicalID(*currentApp), action)
 	case "restart":
 		if trueNASAppRunning(currentApp) {
-			if _, err = entry.provider.ControlApp(ctx, trueNASAppCanonicalID(*currentApp), "stop"); err != nil {
+			// Once the stop is accepted the app must be started again, even if
+			// its stopped state could not be read back or the caller's time ran
+			// out while reading it.
+			_, err = entry.provider.ControlApp(ctx, trueNASAppCanonicalID(*currentApp), "stop")
+			if err != nil && !errors.Is(err, truenas.ErrRefreshAfterAppAction) {
 				return nil, err
 			}
+			startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), truenasAppRestartStartTimeout)
+			defer cancel()
+			ctx = startCtx
 		}
 		nextSnapshot, err = entry.provider.ControlApp(ctx, trueNASAppCanonicalID(*currentApp), "start")
 	default:
@@ -1664,8 +1677,11 @@ func classifyTrueNASError(err error, connectionID string) *internalerrors.Monito
 			errType = internalerrors.ErrorTypeAuth
 			retryable = false
 		}
+		// A held-back sign-in or a TrueNAS internal fault during sign-in does not
+		// mean the saved key or password is wrong.
+		var heldErr *truenas.RPCSignInHeldError
 		var rpcErr *truenas.RPCError
-		if errors.As(err, &rpcErr) {
+		if errors.As(err, &rpcErr) && !errors.As(err, &heldErr) && rpcErr.Code != -32603 {
 			message := strings.ToLower(rpcErr.Message + " " + rpcErr.Reason)
 			if strings.HasPrefix(rpcErr.Method, "auth.") ||
 				strings.EqualFold(rpcErr.Errname, "EACCES") ||

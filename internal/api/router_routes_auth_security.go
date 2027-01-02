@@ -107,7 +107,7 @@ func (r *Router) authorizeSecurityRestart(w http.ResponseWriter, req *http.Reque
 		return ensureSettingsWriteScope(r.config, w, req)
 	}
 
-	if r.bootstrapTokenHash == "" {
+	if !r.bootstrapTokenAvailable() {
 		log.Error().Msg("Bootstrap setup token unavailable; refusing unauthenticated service restart")
 		http.Error(w, "Bootstrap token unavailable", http.StatusServiceUnavailable)
 		return false
@@ -326,13 +326,9 @@ func (r *Router) registerAuthSecurityInstallRoutes() {
 			enabledProviders = ssoCfg.GetEnabledProviders()
 		}
 		hasEnabledSSO := len(enabledProviders) > 0
-		var primaryOIDCConfig *config.OIDCProviderConfig
 		ssoProviders := make([]securityStatusSSOProvider, 0, len(enabledProviders))
 		for i := range enabledProviders {
 			provider := enabledProviders[i]
-			if primaryOIDCConfig == nil && provider.Type == config.SSOProviderTypeOIDC && provider.OIDC != nil {
-				primaryOIDCConfig = provider.OIDC
-			}
 			info := securityStatusSSOProvider{
 				ID:          provider.ID,
 				Name:        provider.Name,
@@ -388,12 +384,14 @@ func (r *Router) registerAuthSecurityInstallRoutes() {
 
 		ssoSessionUsername := ""
 		ssoSessionDisplayName := ""
+		ssoLogoutURL := ""
 		if hasEnabledSSO {
 			if cookie, err := readSessionCookie(req); err == nil && cookie.Value != "" && ValidateSession(cookie.Value) {
 				session := GetSessionStore().GetSession(cookie.Value)
 				if session != nil && (strings.TrimSpace(session.OIDCIssuer) != "" || strings.TrimSpace(session.SAMLProviderID) != "") {
 					ssoSessionUsername = GetSessionUsername(cookie.Value)
 					ssoSessionDisplayName = GetSessionDisplayUsername(cookie.Value)
+					ssoLogoutURL = ssoSessionLogoutURL(session, enabledProviders)
 				}
 			}
 		}
@@ -408,12 +406,10 @@ func (r *Router) registerAuthSecurityInstallRoutes() {
 			ProxyAuthIsAdmin:             proxyAuthIsAdmin,
 			SSOSessionUsername:           ssoSessionUsername,
 			SSOSessionDisplayName:        ssoSessionDisplayName,
+			SSOLogoutURL:                 ssoLogoutURL,
 			TokenScopes:                  authSnapshot.tokenScopes(),
 			SessionCapabilities:          r.securityStatusSessionCapabilities(req.Context()),
 			SettingsCapabilities:         r.securityStatusSettingsCapabilitiesFromSnapshot(authSnapshot),
-		}
-		if primaryOIDCConfig != nil && ssoSessionUsername != "" {
-			authenticatedStatus.SSOLogoutURL = primaryOIDCConfig.LogoutURL
 		}
 		if !authSnapshot.canAccessAdminSurface(config.ScopeSettingsRead) {
 			_ = json.NewEncoder(w).Encode(authenticatedStatus)
@@ -424,7 +420,10 @@ func (r *Router) registerAuthSecurityInstallRoutes() {
 		authLastModified := ""
 		if stat, err := os.Stat(resolveAuthEnvPath(r.config.ConfigPath)); err == nil {
 			authLastModified = stat.ModTime().UTC().Format(time.RFC3339)
-			if !hasAuthentication && r.config.AuthUser == "" && r.config.AuthPass == "" {
+			config.Mu.RLock()
+			noLogin := r.config.AuthUser == "" && r.config.AuthPass == ""
+			config.Mu.RUnlock()
+			if !hasAuthentication && noLogin {
 				configuredButPendingRestart = true
 			}
 		}
@@ -444,6 +443,7 @@ func (r *Router) registerAuthSecurityInstallRoutes() {
 		config.Mu.RLock()
 		tokensConfigured := r.config.HasAPITokens()
 		tokenHint := r.config.PrimaryAPITokenHint()
+		authUsername := r.config.AuthUser
 		config.Mu.RUnlock()
 		status := privilegedSecurityStatusResponse{
 			authenticatedSecurityStatusResponse: authenticatedStatus,
@@ -459,7 +459,7 @@ func (r *Router) registerAuthSecurityInstallRoutes() {
 			IsPrivateNetwork:                    isPrivateNetwork,
 			IsTrustedNetwork:                    isTrustedNetwork(clientIP, trustedNetworks),
 			PublicAccess:                        !isPrivateNetwork,
-			AuthUsername:                        r.config.AuthUser,
+			AuthUsername:                        authUsername,
 			AuthLastModified:                    authLastModified,
 			AgentURL:                            r.resolvePublicURL(req),
 		}
@@ -618,7 +618,9 @@ func (r *Router) registerAuthSecurityInstallRoutes() {
 					http.Error(w, fmt.Sprintf("A recovery session needs a recovery token. Call generate_token, then send the token from %s in the Pulse data directory as X-Recovery-Token.", recoveryTokenFileName), http.StatusForbidden)
 					return
 				}
+				config.Mu.RLock()
 				recoveryUser := strings.TrimSpace(r.config.AuthUser)
+				config.Mu.RUnlock()
 				if recoveryUser == "" {
 					recoveryUser = "recovery"
 				}
@@ -934,6 +936,29 @@ func toExtensionSSOConfigSnapshot(cfg *config.SSOConfig) extensions.SSOConfigSna
 	}
 
 	return out
+}
+
+// ssoSessionLogoutURL returns the sign-out page of the provider the session
+// signed in with, or "" when that provider names none or is no longer enabled.
+// Another provider's page would leave the user signed in at their own.
+func ssoSessionLogoutURL(session *SessionData, enabled []config.SSOProvider) string {
+	issuer := strings.TrimSpace(session.OIDCIssuer)
+	if issuer == "" {
+		return ""
+	}
+	for _, provider := range enabled {
+		if provider.Type == config.SSOProviderTypeOIDC && provider.OIDC != nil &&
+			strings.TrimSpace(provider.OIDC.IssuerURL) == issuer &&
+			strings.TrimSpace(provider.OIDC.ClientID) == strings.TrimSpace(session.OIDCClientID) {
+			// The browser opens this address at sign-out. Saved, imported and
+			// environment values are checked here too, not only when settings change.
+			if validateURL(provider.OIDC.LogoutURL, []string{"https", "http"}) {
+				return provider.OIDC.LogoutURL
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 func toExtensionSSOProvider(p config.SSOProvider) extensions.SSOProvider {

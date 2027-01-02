@@ -1005,12 +1005,13 @@ func (r *Router) StartAIChat(ctx context.Context) {
 	if r.aiHandler == nil {
 		return
 	}
-	if r.monitor == nil {
+	monitor, _ := r.currentMonitors()
+	if monitor == nil {
 		log.Warn().Msg("Cannot start AI chat: monitor not available")
 		return
 	}
 
-	if err := r.aiHandler.Start(ctx, r.monitor); err != nil {
+	if err := r.aiHandler.Start(ctx, monitor); err != nil {
 		log.Error().Err(err).Msg("Failed to start AI chat service")
 		return
 	}
@@ -1343,7 +1344,7 @@ func (w *forecastResourceIterator) ForecastVMs() []forecast.ResourceInfo {
 	vms := w.readState.VMs()
 	result := make([]forecast.ResourceInfo, 0, len(vms))
 	for _, vm := range vms {
-		result = append(result, forecast.ResourceInfo{ID: vm.SourceID(), Name: vm.Name()})
+		result = append(result, forecast.ResourceInfo{ID: vm.SourceID(), Name: vm.Name(), MemoryMayIncludeCache: vm.MemoryEvidence(time.Now()).MayIncludeCache})
 	}
 	return result
 }
@@ -1355,7 +1356,7 @@ func (w *forecastResourceIterator) ForecastContainers() []forecast.ResourceInfo 
 	cts := w.readState.Containers()
 	result := make([]forecast.ResourceInfo, 0, len(cts))
 	for _, ct := range cts {
-		result = append(result, forecast.ResourceInfo{ID: ct.SourceID(), Name: ct.Name()})
+		result = append(result, forecast.ResourceInfo{ID: ct.SourceID(), Name: ct.Name(), MemoryMayIncludeCache: ct.MemoryEvidence(time.Now()).MayIncludeCache})
 	}
 	return result
 }
@@ -2087,7 +2088,8 @@ func (r *Router) WireAlertTriggeredAI() {
 	}
 
 	// 2. Get the Monitor (The Trigger)
-	if r.monitor == nil {
+	monitor, _ := r.currentMonitors()
+	if monitor == nil {
 		log.Debug().Msg("Monitor not available for AI alert callback")
 		return
 	}
@@ -2099,17 +2101,23 @@ func (r *Router) WireAlertTriggeredAI() {
 		return
 	}
 
-	// 3. Connect alert-fired events to the dedicated alert-triggered analyzer.
+	r.alertTriggeredAIWired.Store(true)
+	r.wireAlertTriggeredAI(monitor)
+
+	log.Info().Msg("Alert-triggered AI analyzer wired to monitor")
+}
+
+// wireAlertTriggeredAI also serves the monitor that replaces this one on reload.
+func (r *Router) wireAlertTriggeredAI(m *monitoring.Monitor) {
+	// Connect alert-fired events to the dedicated alert-triggered analyzer.
 	// Patrol's event-triggered runs are owned by the canonical alert bridge /
 	// trigger-manager path, so this callback should not enqueue Patrol directly.
-	r.monitor.SetAlertTriggeredAICallback(func(alert *alerts.Alert) {
+	m.SetAlertTriggeredAICallback(func(alert *alerts.Alert) {
 		if analyzer := r.GetAlertTriggeredAnalyzer(); analyzer != nil {
 			log.Info().Str("alert_identifier", alert.ID).Msg("Alert fired leading to alert-triggered analysis")
 			analyzer.OnAlertFired(alert)
 		}
 	})
-
-	log.Info().Msg("Alert-triggered AI analyzer wired to monitor")
 }
 
 // knowledgeStoreProviderWrapper adapts knowledge.Store to tools.KnowledgeStoreProvider.
@@ -2121,8 +2129,7 @@ func (w *knowledgeStoreProviderWrapper) SaveNote(resourceID, note, category stri
 	if w.store == nil {
 		return fmt.Errorf("knowledge store not available")
 	}
-	// Use resourceID as both guestID and guestName, with a generic type and category
-	return w.store.SaveNote(resourceID, resourceID, "resource", category, "Note", note)
+	return w.store.AddNote(resourceID, category, "Note", note)
 }
 
 func (w *knowledgeStoreProviderWrapper) GetKnowledge(resourceID string, category string) []tools.KnowledgeEntry {

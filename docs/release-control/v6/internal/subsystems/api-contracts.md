@@ -4081,7 +4081,8 @@ payload shape change when the portal presents compact client rows.
     conflict responses cover pruned or missing backups and Docker
     deployments, and not-found covers unknown history entries.
     Both update history reads include `rollback_blocked_reason` for a
-    successful update with a retained pre-v6 backup. This is a read-time
+    successful update with a retained pre-v6 backup, or one whose backup is
+    no longer on disk, so a rollback that must fail is not offered. This is a read-time
     decision. The stored entry and its backup path stay intact.
     `POST /api/updates/rollback` and explicit downgrade requests to
     `POST /api/updates/apply` reject incompatible data formats with HTTP
@@ -5668,6 +5669,12 @@ unchanged. `internal/api/audit_handlers_test.go` pins both methods, duplicate
 aliases, preserved destinations, singleton compatibility and complete-body
 bounds. This proves configuration preservation, not external receiver delivery.
 
+The audit store keeps the accepted addresses in one `audit_config` value. A list
+holds them comma-separated, as every release reads it, unless one contains a
+comma itself: that list is saved as a JSON array, so each address survives a
+restart whole. Both forms are read. `pkg/audit/gap_webhook_settings_test.go`
+pins both.
+
 `isDirectLoopbackRequest` now also requires a local `Host` (`localhost`,
 `*.localhost` or a loopback literal), no reverse-proxy forwarding header and
 no browser request from another origin, and `GetClientIP` reads the right-most
@@ -6406,6 +6413,9 @@ the authoritative analysis outcome.
     `internal/api/recovery_handlers_test.go` pins the above-max and
     non-positive limit meta normalization in the same slice as any handler
     change.
+
+A page number past the end of a resource, recovery or attention list returns an empty page with the real totals,
+however large the number is. It never fails the request.
 
 ### Patrol attention transport
 
@@ -11005,8 +11015,10 @@ request/response surface is the Pulse Unified Agent route family, while
 handler naming, router-owned state, or proof labels as if it were a second
 product-facing API surface.
 The optional split listener must carry that report family and the exact agent
-lifecycle routes `/api/agent/ws`, `/api/agent/version`, `/api/server/info`,
-`/install.sh`, `/install.ps1`, and `/download/pulse-agent`; allowing reports
+lifecycle routes `/api/agent/ws`, `/api/agent/proxmox-proxy/ws`,
+`/api/auto-register`, `/api/agent/version`, `/api/server/info`, `/install.sh`,
+`/install.ps1`, `/download/pulse-agent`, `/download/pulse-agent-helper`, and
+`/download/pulse-agent-runner`; allowing reports
 while returning `404` for the command WebSocket is an invalid partial control
 plane. The connections response must not infer `fleet.remoteControl="enabled"`
 from the report flag alone. It projects `disconnected` when command policy is
@@ -12824,6 +12836,13 @@ health/wearout alert identifier must also agree
 (`TestContract_UnenrichedReportTypesAttachTheSubjectsAlerts`). The legacy
 `node` enricher keeps its name-based match for direct API callers.
 
+A refreshed or rejected lease applies only while the saved refresh token is
+still the one the request was made with, and it is merged into the billing
+state as saved at that moment. `POST /api/license/clear` therefore stays
+cleared when a lease refresh or a v5 migration exchange
+(`internal/api/licensing_legacy_retry.go`) was in flight: it ends the pending
+migration and waits for an exchange in flight before clearing.
+
 `reporting_subject_alerts.go` is an exact shared-default-pipeline exception in
 the Go and shell repository-boundary classifiers, not new migration debt. It
 registers no route, changes no entitlement and imports no private licensing
@@ -13081,6 +13100,10 @@ transport, runner admission or durable receipts returns the existing
 same readiness. The executor has no raw-command fallback. Its typed receipt's
 `MutationCompleted` establishes execution completion separately from readback,
 and a status-only reboot read remains inconclusive.
+Without it, a receipt whose mutation started is execution `inconclusive` with
+`possible_partial_effect`, and one refused before that is `not_run` with the
+agent's refusal code. The agent reports a plain refusal by Proxmox and an
+interrupted command the same way, so neither is called `failed`.
  The node agent remains the executor, while the API
 composition root injects the tenant-scoped monitoring client as a direct
 Proxmox control-plane observer. Fresh, identity-matched control-plane reads use
@@ -14125,6 +14148,14 @@ Demo, sample-data and hosted installs are left out, and so is any data directory
 that was there before. `TestStartsWithoutSetup` pins this. No route or payload
 changes.
 
+Every request reads the allowed CORS origins, the license and SSO handlers read
+the public URL, and the security status handler reads the login name, under the
+config lock that settings saves hold. Answers and headers are unchanged.
+
+First-run security setup answers 409 when another request has saved a login
+since it started, instead of replacing that login and API token. Other setup
+answers are unchanged.
+
 Authenticated app bootstrap needs those values for every role. It must not read
 them from `GET /api/system/settings`, whose `RequireAdmin` plus `settings:read`
 guard protects the complete system settings object, including origin, public
@@ -14483,6 +14514,10 @@ watchdog is unchanged. Instance-authority and self-hosted private imports still
 restore it (`TestCheckTenantImportHoldsArchiveDestinationsToTenantOutboundPolicy`,
 `TestTenantImportRefusesPrivateWatchdogWithoutPersisting`).
 
+Watchdog saves run one at a time, from reading the saved URL to storing the
+result. A save that sends the sentinel therefore keeps a URL that another save
+stored meanwhile (`TestUnchangedWatchdogSaveKeepsURLSavedMeanwhile`).
+
 ### Scheduler health is a monitoring read
 
 `GET /api/monitoring/scheduler/health` names each connection with its URL,
@@ -14543,6 +14578,10 @@ reported as success. Handler failure proofs live in
 `internal/api/alerting/notifications_test.go`, and
 `TestContract_NotificationDestinationWritesPublishOnlyAfterPersistence` pins
 the API publication ordering.
+
+Each of these writes reads its whole body before taking the lock that
+serializes them, so an unfinished request does not delay the others. Status
+codes and payloads are unchanged.
 
 ### Notification failure-class and telemetry schema v15 projection
 
@@ -15239,6 +15278,11 @@ Routes, caller scope/token filtering, cache policy and probe count are unchanged
 `TestContract_DiagnosticsAPIRejectionGuidanceSurvivesSerialization` cover real
 HTTP statuses, private-body controls, same-credential fixture recovery and wire
 attribution. They are not installed permission or guest-recovery acceptance.
+
+`/api/security/status` `settingsCapabilities.auditLog` and the `GET /api/audit*` routes
+also admit a signed-in user whose role allows `read` on `audit_logs` by name, such as the
+built-in auditor (`ensureAuditReadSession`). `internal/api/audit_read_authority_test.go`
+compares the two.
 
 The browser Assistant chat window was retired on 2026-10-22. Its frontend
 client (`frontend-modern/src/api/aiChat.ts`), the dev stream fixture, and the
@@ -16135,6 +16179,7 @@ and `internal/api/configapi/config_node_handlers.go` add optional PVE-only
 
 - `GET /api/config/nodes` always serializes normalized, non-null arrays (`[]` when unset) via `NodeResponse.NormalizeCollections()`.
 - `POST /api/config/nodes` and `PUT /api/config/nodes/{id}` validate entries (max 256 items, max 255 bytes per node name, no NUL/CR/LF control characters; invalid inputs return `400` without mutating saved config) and normalize via `config.NormalizePVENodeFilterList` (trim, drop empty, case-insensitive deduplication).
+- A rename to the name of another connection of the same type returns `409`, because readings, metrics and alerts are keyed by connection name (`Pulse#891`).
 - Omitting `includeNodes` or `excludeNodes` on `PUT` preserves existing saved filters for backward compatibility; sending `[]` or `null` explicitly clears the field.
 
 Verified by `TestPVENodeFilterCRUDAndValidation`.
@@ -16889,6 +16934,78 @@ scheduled tariff transitions without altering route paths, auth scopes, or expor
 adapting `chat.TurnUsage` to `ai.PatrolTurnUsage`.
 Proof: `TestHandleExportAICostHistoryPricesEventsAtEventTimestamp`,
 `TestAdaptPatrolTurnUsagesPreservesResponseModel`.
+
+### Override migration waits for a settings save (1 January 2027)
+
+Alert settings saved by a person, a connection edit or an import are no longer
+undone by the background override migration, which now takes the alert manager's
+edit lock or waits for the next round. Stored settings keep their form.
+
+### AI settings saved while a provider answers (1 January 2027)
+
+A settings save that asks a provider about its models applies only what it
+changed to the settings stored when the answer arrives. Settings, sign-ins and
+usage saved meanwhile stay. Proof:
+`TestAISettingsSaveKeepsSettingsSavedWhileAProviderAnswered`.
+
+### Availability checks keep every change (1 January 2027)
+
+Adding, editing and removing an availability check, and replacing the token of a
+push check, load, change and save the list under one lock, as does the
+background migration of availability links. An edit starts over when its check
+changed meanwhile. Proof: `TestConcurrentAvailabilityEditsAreAllSaved` and
+`TestAvailabilityLinkMigrationKeepsACheckSavedMeanwhile`.
+
+### Metadata patches keep each other's fields (1 January 2027)
+
+Two patches of one guest, container or host at the same time both take effect:
+each reads the stored entry and saves it in one turn. Proof:
+`TestConcurrentMetadataPatchesKeepEachOthersFields`.
+
+### Relay settings saves take turns (1 January 2027)
+
+Every writer of the relay settings loads and saves them under one lock, and a
+settings save holds another until the client it restarts is running. A revoked
+companion token stays revoked and only one relay client remains. Proof:
+`TestRevokedCompanionTokenStaysRevokedDuringOtherRelaySaves` and
+`TestConcurrentRelaySavesLeaveOneClientToStop`.
+
+### Agent deployments that finish while somebody acts on them (1 January 2027)
+
+Cancelling a deployment that has just finished leaves it finished, one retry of
+a deployment runs at a time, and the event stream of a deployment that finished
+while the page connected ends. Proof: `TestCancelLeavesAJobThatJustFinished`,
+`TestOnlyOneRetryOfAJobRunsAtATime` and
+`TestDeployEventsEndWhenTheJobFinishesBeforeTheyStart`.
+
+### A reloaded monitor keeps push, analysis and license (1 January 2027)
+
+Every reload builds a new monitor. It now gets the mobile push, the AI analysis
+of alerts and the license check that the first one got at startup, and request
+handlers read the current monitor under its lock. Proof:
+`TestReloadedMonitorKeepsPushAnalysisAndLicense` and
+`TestMonitorReadersDoNotRaceWithAReload`.
+
+### Connection readers copy the saved list (1 January 2027)
+
+The connection health pass and the lookup of a cluster member's address read the
+configured connections under the configuration lock, so a save at that moment
+cannot hand them a half-written entry. Proof:
+`TestConnectionReadersDoNotRaceWithASave`.
+
+### Diagnostics outlive the caller that started them (1 January 2027)
+
+One diagnostics run is shared by everyone who asks within its cache time. It no
+longer ends when the caller that started it leaves, so a closed page does not
+record reachable connections as failed for the next one. The run keeps its own
+30 second limit. Proof: `TestDiagnosticsOutliveTheCallerThatStartedThem`.
+
+### Assistant streams end with their handler (1 January 2027)
+
+The keepalive and progress writers of an Assistant stream end before its request
+handler returns. A write after that reaches a response the server has already
+recycled and can stop the whole process. Proof:
+`TestAssistantStreamsWriteNothingAfterTheyEnd`.
 
 ### Proxmox connection guest agent readings (29 December 2026)
 

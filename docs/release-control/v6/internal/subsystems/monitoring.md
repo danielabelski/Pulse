@@ -17,6 +17,10 @@
 
 ## Purpose
 
+### Guests on ignored nodes and the cost of a report (1 January 2027)
+
+A guest poll records which guests are on nodes the connection ignores. Their backups on shared storage are left out of the backup list, and the record is dropped with the connection. `AppendHostIdentities` returns hosts in the order of `GetHosts` with only the identity fields filled in, so an accepted report does not copy every other host's disks, sensors and guests. Callers must not change what it returns.
+
 ### Proxmox readings follow what each version really sends (26 December 2026)
 
 A field Proxmox leaves out is an absent reading, never a zero. A node listed
@@ -417,6 +421,11 @@ its breaker state or the cause of the delay. `TestSchedulerHealthDistinguishesOv
 checks equal queue counts before and after a scheduled time, selection of the
 oldest, claim exclusion and retry boundaries. `TestHandleSchedulerHealth_ReturnsQueuedOverdueAge`
 checks the same distinction through the HTTP response.
+
+`SchedulerHealth` copies the backup permission warnings in the same critical section as the
+other per-connection maps. Backup polls write them under `m.mu`, and Go stops the process
+when a map is read while it is being written. Proof:
+`TestSchedulerHealthIsSafeWithBackupPermissionWarnings`.
 
 Refreshing an already queued poll updates its cadence and metadata without
 repairing the heap when its effective deadline and priority stay the same.
@@ -1346,6 +1355,12 @@ scan. A longer interval does not request a catch-up.
 `TestBackupPollCompletionRespectsSavedCadence` covers both providers with an
 active scan during the save, a tick before it finishes, and ticks afterwards.
 
+Times read from Proxmox VE, PBS, PMG and TrueNAS that JSON cannot carry (past year 9999, such as a damaged
+file date or milliseconds where seconds belong) count as missing. The record keeps its other fields, so one bad
+time cannot fail a backup list or remove its guest from the resource list. Proof:
+`TestProviderTimesPastYear9999KeepBackupsAndResourcesEncodable` and
+`TestTimesPastYear9999KeepSnapshotAndHistoryEncodable`.
+
 Client replacement (including fallback), runtime replacement and connection
 retirement cancel/invalidate that owner. Each local acceptance boundary checks
 the owner and registered client under the same publication fence used by those
@@ -1901,6 +1916,12 @@ Any partial result returned with an error is discarded. Other guests in the
 same cycle still accept fresh or empty listings normally, and another instance's
 inventory is untouched. A later successful empty reply still establishes removal.
 
+A guest that left the inventory keeps its rows too, because it may only be
+unread. Each poll asks its last node for its snapshots, and only the node's
+answer that it holds no configuration for that guest (`IsGuestConfigMissing`)
+removes them, their alert and their Recovery points. Any other reply keeps them.
+`TestSnapshotsOfDeletedGuestGoOnceProxmoxConfirmsIt` pins this.
+
 `TestSnapshotCollectionFailureIsNotRemoval` exercises both guest kinds, repeated
 errors, partial replies, independent guest/instance membership and warning
 occurrence/acknowledgement continuity through the actual poller and served state.
@@ -2412,6 +2433,17 @@ alone, while polls read the same connection under `m.mu`. `Monitor.EditConfig` t
 monitor first, because building one takes `config.Mu`. It normalises and saves copies,
 and writes the file after releasing both locks. Proof:
 `TestEditConfigIsSafeWithPollReaders`, `TestClusterDetectionSurvivesMonitorReload`.
+
+A poll's own changes go through `Monitor.EditConfig` too: node status after every cluster
+poll, cluster membership, merged duplicates and a working port. They took `m.mu` alone,
+which does not keep out requests. Polls read the discovery settings under `config.Mu`,
+where a settings save replaces them. Proof: `TestPollConfigWritesAreSafeWithRequestReaders`,
+`TestDiscoverySettingsSaveIsSafeWithPolls`.
+
+Recording polled backups copies the names of the configured PBS connections under both locks
+before it forgets what removed connections reported. Removing a connection shrinks that list
+in place, so a read outside the locks could index past its end. Proof:
+`TestBackupIngestIsSafeWithPBSConnectionRemoval`.
 
 ### Repeatable resource wiring publishes a complete binding once
 
@@ -3609,6 +3641,12 @@ last-known with their QGA provenance, metadata is not renewed, CPU advances,
 and guest metrics are not renewed. This is synthetic source/consuming-surface proof, not attribution of
 the original freeze or native thaw/restart recovery.
 
+Two uncertain completions in a row of the same command hold only that command
+for five minutes (`callGuestAgentCommand`), so one that never finishes cannot go
+first after every one-minute pause and starve the ones behind it. The hold sends
+less, never more: every command still passes the shared guard. Proof:
+`TestSlowGuestCommandDoesNotStarveTheOthers`.
+
 The success boundary also checks compatibility with the command sent, before
 postflight lock reads or release of shared admission. Present, non-null fields
 exclusive to another supported command (file content, OS identity, agent command
@@ -4197,6 +4235,28 @@ checks the actual saved probe and list handlers against never-polled and
 previously observed-but-failing runtime states. A synthetic successful login
 with a required pool-method failure is not attribution of the native #2382
 regression; the failing appliance/session method remains field evidence.
+
+### TrueNAS ended sessions and sign-in limits — issue #2382
+
+TrueNAS can end a sign-in and leave its WebSocket open. It then refuses every
+call with `ENOTAUTHENTICATED`. Such a session is unusable: discard it with the
+close reason `signed_out`, sign in again and repeat a read once. An action is
+not repeated; its error says it did not run, because TrueNAS checks the sign-in
+before it runs a method.
+
+TrueNAS allows 20 sign-ins a minute per method and source address and answers
+the rest with `EBUSY`, whatever the credentials are. That answer, and an
+internal error (`-32603`) during sign-in, are never classified as `auth`.
+One client starts at most 18 sign-ins in any minute. After an `EBUSY` answer it
+holds further sign-ins for a minute, and after a refused key or password for 30
+seconds, so the many reads of one poll do not each offer it again. A held
+sign-in returns the original reason without opening a socket.
+A changed saved connection makes a new client, so its first attempt is not held.
+
+`internal/truenas/session_recovery_test.go` covers ended sessions for reads,
+streams and actions, a revoked key, the TrueNAS limit and a connection that
+keeps dropping. `TestClassifyTrueNASError` covers the poll category. The wire
+shapes follow the public TrueNAS middleware source, not a reporter capture.
 
 ### TrueNAS app CPU JSON numbers preserve readings and sessions — issue #2400
 
@@ -4800,6 +4860,10 @@ while keeping the last successful observation timestamp on retained records.
 Quick temperature refreshes and typed read-state conversions must preserve that
 cadence rather than falling back to the general node polling interval. It feeds
 the canonical source-freshness contract, not a model-generated diagnosis.
+Records of a node the poll did not read stay only while that node is in the
+reconciled membership, which includes offline and temporarily unlisted members.
+Disks of a node that left the cluster go at the next disk poll.
+Proof: `TestMaybePollPhysicalDisksAsync_DropsDisksOfRemovedNode`.
 Proof: the async fallback poll in `monitor_pve_disk_fallback_test.go`, the canonical
 roundtrip in `issue1595_collection_trust_test.go`, and registry cadence/recovery
 coverage. Live `/api/resources` and final Assistant browser proof are also required.
@@ -5382,6 +5446,15 @@ published as `models.Host.IdentityConflict` carrying the flapping values so
 downstream surfaces can warn, and it must clear on its own once only one
 machine keeps reporting for the window. Monitoring must not auto-split the
 collapsed identity here either; the remedy belongs to the operator.
+Current agents stamp a process stream on each report, and the report order
+retires one clone's stream once the other reports. Its later reports are refused,
+so both trackers also watch a refused report of a retired stream that was
+authored after the report that replaced it. Only the conflict is published:
+readings, last seen and the report lease stay those of the accepted report. A
+late delivery from an agent that has since restarted was authored before it and
+is not a sign of a second machine
+(`TestApplyHostReportFlagsClonesWithReportStreams`,
+`TestApplyDockerReportFlagsClonesWithReportStreams`).
 Unified Agent module projection is report-authored and additive. When one
 agent sends host and Docker reports for the same machine identity, monitoring
 must refresh one canonical machine carrying both facets so the Hosts and
@@ -5639,7 +5712,9 @@ state aggregation applies the identical doctrine one layer down.
 Storage risk assessment owns the wearout evidence boundary for every consumer.
 `storagehealth.WearoutReported` is the single authority for whether a wearout
 reading is evidence: `-1` is unreported, a positive value is always evidence,
-and `0` is evidence only from a non-rotational device. Callers must not
+and `0` is evidence only from a non-rotational device, or when the disk's
+`WearoutSpent` marker (`storagehealth.WearoutSpent`) records that a source proved
+it before a linked agent's `sata` or `sas` replaced the type. Callers must not
 recompute that boundary inline. Read-state projection of physical disks must
 also preserve the unreported sentinel rather than collapsing an absent facet
 onto the struct zero value, because `0` is a real reading meaning no endurance
@@ -5933,6 +6008,15 @@ poll merged into it.
 `internal/monitoring/physical_disk_roundtrip_test.go` pin the merge, the
 fallback and the poller end to end, and `TestProxmoxDiskAlertsRunOnMergedDiskState`
 in `canonical_guardrails_test.go` pins the signature and call.
+
+Between full disk polls, `mergeNVMeTempsIntoDisks` lets a new node sensor
+reading replace a carried one only when the carried one came from the same
+sensor lists. A reading matched to the disk by SMART identity or path is not
+replaced by the ordered NVMe list, and a temperature from any other source is
+left alone. `TestSkippedDiskPollRefreshesNodeSensorTemperatures` pins this.
+The NVMe list names no disk, so a disk's place in it counts every NVMe disk of
+the node, including those SMART already gave a temperature
+(`TestNVMeSensorOrderCountsDisksMatchedBySMART`).
 
 Switching mock mode fences the alert evaluations that read mode-dependent data
 (`mockModeFence`, `internal/monitoring/mock_mode_fence.go`). `GetState`, the
@@ -6822,6 +6906,15 @@ service-history reads plus denial/recovery without fabricated samples.
     for Failed pods, then healthy pods, then remaining Failed ones. A pod's reason
     also covers what its phase and app containers do not say: Terminating,
     Unschedulable, and a stuck init container as `Init:<reason>`.
+    VolumeSnapshot and Velero lists are read page by page for the same reason,
+    and only the newest are sent. Snapshots follow the namespace filters.
+    A Service's external addresses are the ones kubectl shows, including the
+    load balancer address from its status.
+    A claim that waits for its first pod says so, and a volume or claim being
+    deleted has the phase Terminating.
+    A Deployment or autoscaler carries the condition that stopped it, and a Job
+    carries the state kubectl shows, since replica and pod counts can look right
+    or wrong without it.
     ConfigMap and Secret payload values must not be collected for inventory.
     Current agents must prefer the Kubernetes metadata-only API path for
     ConfigMap and Secret inventory and mark those rows as metadata-only; older
@@ -9387,7 +9480,9 @@ name, provider-scoped flag, native aliases, TLS fingerprint and linked agent ID,
 the config-derived ones stamped the way `pollPVENode` stamps them. With the
 unified ID a node re-keys on every failed poll, and without its cluster
 identity a cluster member changes canonical ID for the length of an outage.
-A preserved node keeps its
+A preserved node also keeps its guest URL, CPU model, root disk usage, pending
+updates and temperature setting, and its CPU reading while the grace lasts
+(`TestUnreachableNodeKeepsItsLastKnownDetails`). It keeps its
 temperature only under the same carry rules and loses it when it goes
 offline. Node memory carry-over after a failed status read uses the poller's own
 validated `NodeMemorySnapshot`, not the read state, which holds the agent's
@@ -10516,7 +10611,9 @@ resolves hostname endpoints through the process-global cached resolver that
 because the resolver caches lookup failures as well as answers, repeat poll
 cycles cost a cache hit rather than a query — roughly one query per endpoint
 host per DNS cache refresh, whose interval operators set through
-`DNS_CACHE_TIMEOUT`. There is deliberately no second, policy-level verdict
+`DNS_CACHE_TIMEOUT`. While DNS cannot answer, that refresh keeps a host's last
+address (`dns_last_answer.go`); an answer that the name does not exist still
+removes it. There is deliberately no second, policy-level verdict
 cache: it would buy nothing on top of the resolver cache, would make the
 verdict trail the configuration, and would freeze a fail-open
 resolution-failed verdict in place for the length of its window. The effective
@@ -10545,6 +10642,10 @@ the temperature SSH key on disk) and from every system-settings save
 settings API), so repairing the key — or saving settings after repairing SSH
 access any other way — is retried on the next cycle rather than after a window
 that has compounded to fifteen minutes.
+An SSH command that ended or passed its deadline is given two more seconds for its
+output to close. A jump host or proxy helper it started inherits that output and can
+outlive it, and the node's poll would otherwise wait for the helper. Proof:
+`TestDefaultCommandRunnerDoesNotWaitForLeftoverHelper`.
 The shared socket dialler also tries the usable addresses in that one cached
 answer rather than discarding all but the first. It preserves answer order,
 filters explicit IPv4/IPv6 networks and deduplicates equivalent literals.
@@ -10736,6 +10837,11 @@ record per occurrence. Restart therefore backfills recent missed recurrences
 without mutable scheduler state or duplicate reports; ancient windows remain
 out of scope. `internal/maintenancesentinel/sentinel_test.go` and
 `verification_test.go` are the focused proof.
+Evidence is read under the resource's own keys: the registry resolves the window's
+resource ID, its metrics target gives the history key, and `AlertSubject` names the
+machine an alert belongs to, including alerts on its filesystems. A resource without cpu
+or memory history still reports no metric source. Proof:
+`TestMaintenanceVerification_UsesHistoryAndAlertsOfInventoriedResources`.
 
 ### Agent privilege profile is descriptive model state
 
@@ -10782,6 +10888,12 @@ result caching (minipc probe-storm incident, 2026-08-20):
   completed success closes the breaker. Checker reconfiguration resets
   claims, streaks, and breakers. The breaker belongs to one node on one
   connection, because node names repeat across connections.
+- **An empty inventory must last.** A report with no containers from a guest
+  that had some is held back for 30 seconds (`dockerEmptyInventoryGrace`),
+  because a recreate can empty one poll. It is then applied, so removed
+  containers go and the host keeps checking in. Any other report starts the
+  wait over
+  (`TestMonitorCollectProxmoxGuestDockerInventory_AcceptsLastingEmptyReport`).
 - **Two machines, one name (#2681).** Both hold a command session, so a token's
   one session may be either machine's, and `ProxmoxNodeAgentOwnsTokenSession` still
   refuses when another agent of that name holds the token. A proven agent with no
@@ -10839,6 +10951,10 @@ shape and pins one full storage walk with no additional shared-size request.
 `TestCollectStorageUsageDecouplesFullDaemonScanFromLiveTelemetry` and
 `TestCollectStorageUsageThrottlesInitialTransientFailureWithoutRetry` pin the
 cadence, stale-result continuity, and no-retry boundary.
+Image digests for update checks are read once per image and reused for up to 15
+minutes, for running and stopped containers alike. A name or digest that changes
+in the live image list, another image ID, or a manual update check reads them
+again. `TestLocalImageDigestsAreReusedUntilTheImageCanDiffer` pins this.
 
 ### External dead-man proves canonical loop liveness across restarts
 
@@ -10992,6 +11108,12 @@ fails, but the token stays consistently active instead of disappearing only
 from the live process and silently returning after restart. Success and
 forced-write-failure coverage lives in
 `internal/monitoring/monitor_host_agent_removal_lifecycle_test.go`.
+A token counts as used elsewhere when a live record has it, or when another
+host enrolled with it was last seen within the continuity retention. After a
+Pulse restart a machine that has not reported yet is known only from that
+entry, and revoking its token would lock it out
+(`TestRemovalKeepsTokenOfHostSilentSinceRestart`,
+`TestRemoveHostAgentRevokesTokenOfLongGoneHost`).
 Collector self-uninstall is stricter than operator removal: while holding the
 host lifecycle write lock it verifies the exact live host/token binding,
 persists the removal tombstone, and durably revokes a dedicated credential
@@ -11180,6 +11302,14 @@ while it was preparing the replacement. Once publication is admitted, it
 finishes with its existing consent barriers and replacement ordering. This
 does not change teardown time limits, ordinary success and config errors, or
 router refresh ordering. `Stop` alone is not parent-context cancellation.
+
+A reload that stopped the previous runtime but could not finish its handover
+still returns its error, and monitoring is off until a replacement runs. The
+reload watcher then retries after one second, backing off to 30, until it
+succeeds, and refreshes the holders of the previous monitor through the hook
+set with `SetRecoveredHook`. The stop rules do not change: a retry opens no
+replacement while the old loops or writers run. `Stop` ends the retries
+(`TestReloadRecoversOnceASlowMonitoringLoopHasStopped`).
 
 `internal/monitoring/reload_test.go` exercises cancellation before submission,
 without a request consumer, and after acceptance, plus late completion and
@@ -12110,6 +12240,9 @@ the optional balloon fields onto `models.HostLibvirtDomain`. Verified by
 optional `expectedValue`, default port `53`) using `github.com/miekg/dns`.
 Verified by `internal/config/availability_test.go` and
 `internal/availabilityprobe/dns_test.go`.
+An assigned agent receives the same `dns` settings in its `availabilityTargets`, and the
+server keeps only failure codes `availabilityprobe.IsDNSFailureCode` recognizes from its
+report. Proof: `TestAssignedAgentCanRunDNSCheck`.
 
 ### Inbound push and heartbeat availability checks (Stage 2 Build, 24 November 2026)
 
@@ -12137,6 +12270,12 @@ pings sent while Pulse was down are lost and frequent jobs must be able to
 report first. A resumed check owes its next ping counted from the moment it
 resumes; pings are ignored while it is paused, so neither the pause nor a
 failure from before it counts against the job.
+
+A ping can arrive while its deadline is being judged. `availabilityPushMu` is held from
+a push check's change of state until its status is published, and a missed deadline
+counts only if nothing was heard since it was judged. The job's last report therefore
+always wins. The lock is taken before `m.mu` and never held while saving. Proof:
+`TestMonitorPushAvailabilityPingWinsOverConcurrentDeadlineCheck`.
 
 
 ### PBS and PMG poll truthfulness, pause isolation, and unified storage reconciliation
@@ -12252,6 +12391,7 @@ and empty lists preserve the default monitor-all behavior.
 - `pollPVEBackupsAndSnapshots` and `pollBackupTasksWithNodes` (`internal/monitoring/monitor_backups.go`, `internal/monitoring/backup_task_history.go`) pass the filtered allowed nodes into `(*proxmox.Client).GetBackupTaskHistoryForNodes` / `(*proxmox.ClusterClient).GetBackupTaskHistoryForNodes` (`pkg/proxmox/backup_history.go`) and `GetBackupTasksForNodes` (`pkg/proxmox/client.go`, `pkg/proxmox/cluster_client.go`), avoiding `/nodes/<excluded>/tasks` and `/access/permissions` queries and preventing excluded-node 403s from poisoning `BackupHistoryCollection` for allowed nodes; fallback `GetBackupTasks` adapters, `retainUnreadBackupTasks`, and `UpdateBackupTasksForInstance` also filter out excluded nodes before task-log synthesis and durable ingestion.
 - `reconcilePVENodeInventory`, `reconcileUncertainPVENodeInventory` (`internal/monitoring/monitor_pve_cluster.go`), and `markPVEInstanceNodesUnreachable` (`internal/monitoring/monitor_pve.go`) preserve unfiltered `ClusterEndpoints` for failover and UI node selection while omitting excluded nodes from published and unreachable/grace-retained node inventory; `placeholderNodesForInstance` mirrors the same rule without synthesizing a cluster-named fallback when all endpoints are excluded.
 - Cluster-wide `GetClusterResources(ctx, "vm")` (`internal/monitoring/monitor_pve_guest_poll.go`), `pollReplicationStatusOwned` (`internal/monitoring/monitor_pve_replication.go`), `maybePollPhysicalDisksAsync` (`internal/monitoring/monitor_pve.go`), and `pollStorageWithNodes` (`internal/monitoring/monitor_polling_storage.go`) filter live and carried-forward/prior-state records through `PVEInstance.AllowsNode` so newly excluded members' guests, replication jobs, disks, and storage drop immediately instead of being retained across grace or skip windows.
+- `getPVEReplicationStatus` asks for per-node job status only when the job's source node is allowed.
 
 Verified by `TestPVEInstanceNodeFilterHelpers`,
 `TestPVENodeFilterPersistenceRoundTripAndBackwardCompatibility`,
@@ -12316,6 +12456,15 @@ accept any caller the route admits. Proof: `docker_command_token_test.go`.
 `internal/ssh/knownhosts`. A name that starts with `-`, or holds a space or a control
 character, is refused before `ssh-keyscan` runs. No such name could be reached before.
 Failure backoff is unchanged. Proof: `internal/monitoring/knownhosts_test.go`.
+
+### A removed SSH host key is read again, a saved one never replaced (1 January 2027)
+
+`internal/monitoring/knownhosts.go` checks that a host it has saved is still in the file.
+If the entry is gone, it scans the host again without a restart. While the file holds a
+key for that host and port, or any hashed, pattern or `@` marker entry that cannot be
+matched by name, nothing is scanned or added, so ssh keeps refusing a changed key.
+Proof: `TestEnsureScansAgainAfterEntryRemoved` and
+`TestEnsureNeverAddsChangedKeyBesideSavedOne`.
 
 ### Broadcast health binds alert owners per registry generation (23 December 2026)
 
@@ -12578,6 +12727,28 @@ Proof: `TestInstallerKeepsItsUnpackedReleasePrivate`,
 Proof: `TestAgentFileCopyNeverWritesThroughALink`,
 `TestAgentScriptCopyHasOnlyTheServiceAccountsRights`.
 
+### Override migration waits for a settings save (1 January 2027)
+
+Alert settings saved by a person, a connection edit or an import are no longer
+undone by the background override migration, which now takes the alert manager's
+edit lock or waits for the next round. Stored settings keep their form.
+
+### Availability checks keep every change (1 January 2027)
+
+Adding, editing and removing an availability check, and replacing the token of a
+push check, load, change and save the list under one lock, as does the
+background migration of availability links. An edit starts over when its check
+changed meanwhile. Proof: `TestConcurrentAvailabilityEditsAreAllSaved` and
+`TestAvailabilityLinkMigrationKeepsACheckSavedMeanwhile`.
+
+### A reloaded monitor keeps push, analysis and license (1 January 2027)
+
+Every reload builds a new monitor. It now gets the mobile push, the AI analysis
+of alerts and the license check that the first one got at startup, and request
+handlers read the current monitor under its lock. Proof:
+`TestReloadedMonitorKeepsPushAnalysisAndLicense` and
+`TestMonitorReadersDoNotRaceWithAReload`.
+
 ### Node disks nobody polls, and alert counts before a save (27 December 2026)
 
 `Monitor.nodeDisksUnpolled` tells the alert manager when a node's own connection has
@@ -12615,3 +12786,41 @@ Proof: `TestKubernetesCPUPercentUsesFractionalCores`.
 
 `serverVersion` in `internal/monitoring/monitor.go` fills `stats.version` with the release `/api/version` reports,
 resolved once per process. Proof: `TestStateStatsReportTheRunningVersion`.
+
+### Docker and Podman readings say what was read (1 January 2027)
+
+- Image checks compare the image itself. A registry's ETag that is not a digest, or an index
+  republished with the same image, is not an update, and an image that is already current spends no
+  pull from the host's allowance.
+- A volume count that Docker did not give is unknown, sent as -1, not zero.
+- Pod, Compose and auto-update details of a Podman container are kept from the report.
+- Containers that were only listed write no usage history.
+- Containers and ports keep one order, and a container keeps its own name beside its links.
+- A container's CPU is on the one-core scale with or without Docker's system counter. Windows
+  has none.
+- A list that could not be read repeats the last one until that is too old to trust.
+
+Proof: `registry_etag_test.go`, `registry_same_image_test.go`, `daemon_compat_test.go`,
+`podman_compat_test.go`, and `docker_report_states_test.go`.
+
+### Host network rates compare like with like (1 January 2027)
+
+`applyHostReportWithStatus` in `internal/monitoring/monitor_agents.go` keeps one rate series for each
+interface and adds the rates up. A container link that appears does not interrupt the host's rate,
+and an interface that gets its address back is counted from its last reading, not from boot.
+Proof: `TestHostRatesDoNotSpikeWhenCountersReturn`,
+`TestApplyHostReportNetworkRateIgnoresAReturningInterface`,
+`TestApplyHostReportNetworkRateSurvivesContainerLinks`.
+
+### An unread libvirt inventory is not charted again (1 January 2027)
+
+A report without a libvirt inventory keeps the last one, which goes stale by its own time, and
+writes no VM history. Proof: `TestApplyHostReportUnreadLibvirtWritesNoHistory`.
+
+### Host networking on Windows agents (1 January 2027)
+
+An update decides whether a container is on the host's network from its network
+mode alone. Docker's library says no whenever it is compiled for Windows, so an
+agent there kept a hostname the daemon refuses or that belongs to the host.
+
+Proof: `TestUpdateKeepsHostnameOnHostNetwork` on the Windows job.

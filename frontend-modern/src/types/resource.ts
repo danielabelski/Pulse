@@ -578,6 +578,8 @@ export interface ResourcePhysicalDiskMeta {
   sizeBytes?: number;
   health?: string;
   wearout?: number;
+  /** Wearout is 0 and a source proved it, whatever the disk type says. */
+  wearoutSpent?: boolean;
   temperature?: number;
   rpm?: number;
   used?: string;
@@ -955,6 +957,8 @@ export interface ResourceDockerMeta {
   failureLog?: DockerFailureLog;
   restartCount?: number;
   exitCode?: number;
+  /** A process in the container was killed for lack of memory since it last started. */
+  oomKilled?: boolean;
   cpuRawPercent?: number;
   cpuCapacityPercent?: number;
   cpuCapacityCores?: number;

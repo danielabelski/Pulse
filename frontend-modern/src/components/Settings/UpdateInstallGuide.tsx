@@ -8,6 +8,8 @@ import { getShippedDocUrl } from '@/utils/docsLinks';
 import { CopyCommandBlock } from '@/components/Settings/CopyCommandBlock';
 import { ExternalTextLink } from '@/components/shared/ExternalTextLink';
 import { LoadingSpinner } from '@/components/shared/LoadingSpinner';
+import { presentationPolicyIsReadOnly } from '@/stores/sessionPresentationPolicy';
+import { sessionCanApplySystemUpdates } from '@/stores/sessionSettingsCapabilities';
 import {
   buildUpdateInstallGuide,
   IDLE_DOCKER_PRO_NOTICE,
@@ -54,7 +56,7 @@ function InstallStep(props: { step: UpdateInstallStep; index: number }) {
         />
       </Show>
       <Show when={props.step.note}>
-        <p class="ml-0 text-xs text-green-600 dark:text-green-400 sm:ml-8">{props.step.note}</p>
+        <p class="ml-0 text-xs text-green-700 dark:text-green-400 sm:ml-8">{props.step.note}</p>
       </Show>
     </div>
   );
@@ -73,6 +75,7 @@ export const UpdateInstallGuide: Component<UpdateInstallGuideProps> = (props) =>
     !props.versionInfo?.isSourceBuild &&
     props.updateInfo?.available;
   const storageWarning = () => props.updatePlan?.readiness?.checks.some(needsDockerDataMove);
+  const canInstall = () => !presentationPolicyIsReadOnly() && sessionCanApplySystemUpdates();
   const readinessBlocked = () => props.updatePlan?.readiness?.status === 'blocked';
   const introText = () =>
     readinessBlocked()
@@ -165,9 +168,9 @@ export const UpdateInstallGuide: Component<UpdateInstallGuideProps> = (props) =>
                   </svg>
                 </div>
                 <div>
-                  <h4 class="text-base font-semibold text-green-900 dark:text-green-100">
+                  <h3 class="text-base font-semibold text-green-900 dark:text-green-100">
                     {guide()!.headerTitle}
-                  </h4>
+                  </h3>
                   <p class="text-xs text-green-700 dark:text-green-300">
                     {readinessBlocked()
                       ? `Review the checks for version ${props.updateInfo?.latestVersion}.`
@@ -176,7 +179,7 @@ export const UpdateInstallGuide: Component<UpdateInstallGuideProps> = (props) =>
                 </div>
               </div>
 
-              <Show when={props.updatePlan?.canAutoUpdate}>
+              <Show when={props.updatePlan?.canAutoUpdate && canInstall()}>
                 <button
                   type="button"
                   onClick={props.onInstallUpdate}
@@ -186,7 +189,7 @@ export const UpdateInstallGuide: Component<UpdateInstallGuideProps> = (props) =>
                       ? 'cursor-not-allowed bg-green-400 text-white dark:bg-green-600'
                       : readinessBlocked()
                         ? 'cursor-not-allowed bg-red-200 text-red-800 dark:bg-red-900/25 dark:text-red-200'
-                        : 'bg-green-600 text-white hover:bg-green-700'
+                        : 'bg-green-700 text-white hover:bg-green-800'
                   }`}
                 >
                   <Show

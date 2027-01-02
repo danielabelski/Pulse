@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ var (
 	zpoolLookPath = exec.LookPath
 	zpoolStat     = os.Stat
 	zpoolRun      = boundedexec.Output
+
+	resolveZFSMemberLink = filepath.EvalSymlinks
 )
 
 var commonZpoolPaths = []string{
@@ -64,9 +67,19 @@ func ZFSDiskPoolMap(ctx context.Context) (map[string]string, error) {
 			continue
 		}
 		for _, member := range members {
-			for _, key := range normalizeZFSMemberKeys(member) {
-				if _, ok := result[key]; !ok {
-					result[key] = pool
+			names := []string{member}
+			// A link by partition UUID, WWN or controller path does not name
+			// the disk, so add the device it points to now.
+			if strings.HasPrefix(member, "/dev/") {
+				if device, err := resolveZFSMemberLink(member); err == nil && device != member {
+					names = append(names, device)
+				}
+			}
+			for _, name := range names {
+				for _, key := range normalizeZFSMemberKeys(name) {
+					if _, ok := result[key]; !ok {
+						result[key] = pool
+					}
 				}
 			}
 		}
@@ -248,6 +261,10 @@ func normalizeZFSMemberKeys(raw string) []string {
 	return out
 }
 
+// zfsLetteredDiskRe matches disks named by letter, where trailing digits are a
+// partition. FreeBSD numbers its disks instead, so ada1 is a whole disk.
+var zfsLetteredDiskRe = regexp.MustCompile(`^(?:sd|hd|vd|xvd)[a-z]+$`)
+
 func stripZFSPartitionSuffix(name string) string {
 	if name == "" {
 		return ""
@@ -278,11 +295,8 @@ func stripZFSPartitionSuffix(name string) string {
 		return name
 	}
 	prefix := name[:i]
-	for j := 0; j < len(prefix); j++ {
-		c := prefix[j]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-			return name
-		}
+	if !zfsLetteredDiskRe.MatchString(prefix) {
+		return name
 	}
 	return prefix
 }

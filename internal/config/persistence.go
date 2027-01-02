@@ -621,8 +621,12 @@ func (c *ConfigPersistence) writeConfigBackupLocked(path string, data []byte, pe
 // hold. A missing file means a concurrent loader already moved it aside; that
 // counts as preserved.
 func (c *ConfigPersistence) preserveCorruptConfigFileLocked(path string) error {
+	return preserveCorruptFile(c.fs, path)
+}
+
+func preserveCorruptFile(fs FileSystem, path string) error {
 	preservedPath := path + ".corrupt-" + time.Now().UTC().Format("20060102-150405")
-	if err := c.fs.Rename(path, preservedPath); err != nil {
+	if err := fs.Rename(path, preservedPath); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
@@ -644,7 +648,11 @@ func saveJSON[T any](c *ConfigPersistence, filePath string, data T, encrypt bool
 func saveJSONWithLimit[T any](c *ConfigPersistence, filePath string, data T, encrypt bool, maxBytes int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return saveJSONWithLimitLocked(c, filePath, data, encrypt, maxBytes)
+}
 
+// saveJSONWithLimitLocked is saveJSONWithLimit for a caller that holds c.mu.
+func saveJSONWithLimitLocked[T any](c *ConfigPersistence, filePath string, data T, encrypt bool, maxBytes int64) error {
 	jsonData, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config data for %s: %w", filePath, err)
@@ -745,7 +753,12 @@ func loadSliceWithMode[T any](c *ConfigPersistence, filePath string, decrypt boo
 		c.mu.Lock()
 		defer c.mu.Unlock()
 	}
+	return loadSliceLocked[T](c, filePath, decrypt, readOnly)
+}
 
+// loadSliceLocked is loadSliceWithMode for a caller that holds c.mu, for
+// writing unless readOnly.
+func loadSliceLocked[T any](c *ConfigPersistence, filePath string, decrypt bool, readOnly bool) ([]T, error) {
 	data, err := readLimitedRegularFileFS(c.fs, filePath, maxConfigSliceFileSizeBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1030,11 +1043,38 @@ func (c *ConfigPersistence) LoadVMwareConfigReadOnly() ([]VMwareVCenterInstance,
 // SaveAvailabilityTargets persists agentless availability target configuration
 // to encrypted storage.
 func (c *ConfigPersistence) SaveAvailabilityTargets(targets []AvailabilityTarget) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.saveAvailabilityTargetsLocked(targets)
+}
+
+// UpdateAvailabilityTargets changes the saved checks in one step, so that two
+// edits at once cannot each write back the list they loaded. Operators and the
+// background link migration both edit this list. change runs under the
+// persistence lock: it must not do I/O or take other locks. Its error is
+// returned and nothing is saved.
+func (c *ConfigPersistence) UpdateAvailabilityTargets(change func([]AvailabilityTarget) ([]AvailabilityTarget, error)) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	targets, err := loadSliceLocked[AvailabilityTarget](c, c.availabilityFile, true, false)
+	if err != nil {
+		return err
+	}
+	for i := range targets {
+		targets[i] = NormalizeAvailabilityTarget(targets[i])
+	}
+	if targets, err = change(targets); err != nil {
+		return err
+	}
+	return c.saveAvailabilityTargetsLocked(targets)
+}
+
+func (c *ConfigPersistence) saveAvailabilityTargetsLocked(targets []AvailabilityTarget) error {
 	normalized := make([]AvailabilityTarget, 0, len(targets))
 	for _, target := range targets {
 		normalized = append(normalized, NormalizeAvailabilityTarget(target))
 	}
-	return saveJSONWithLimit(c, c.availabilityFile, normalized, true, maxConfigSliceFileSizeBytes)
+	return saveJSONWithLimitLocked(c, c.availabilityFile, normalized, true, maxConfigSliceFileSizeBytes)
 }
 
 // LoadAvailabilityTargets loads agentless availability target configuration
@@ -1511,6 +1551,11 @@ func (c *ConfigPersistence) SaveAlertConfig(config alerts.AlertConfig) error {
 	if int64(len(data)) > maxConfigSliceFileSizeBytes {
 		return fmt.Errorf("%w: encoded alert config is %d bytes (limit %d)", ErrFileTooLarge, len(data), maxConfigSliceFileSizeBytes)
 	}
+	if c.tx == nil {
+		if err := c.keepUnloadableAlertFileLocked(); err != nil {
+			return fmt.Errorf("persist alert config: %w", err)
+		}
+	}
 	if err := c.writeConfigFileLocked(c.alertFile, data, 0600); err != nil {
 		return fmt.Errorf("persist alert config: %w", err)
 	}
@@ -1519,38 +1564,32 @@ func (c *ConfigPersistence) SaveAlertConfig(config alerts.AlertConfig) error {
 	return nil
 }
 
-// LoadAlertConfig loads alert configuration from file
-func (c *ConfigPersistence) LoadAlertConfig() (*alerts.AlertConfig, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	data, err := readLimitedRegularFileFS(c.fs, c.alertFile, maxConfigSliceFileSizeBytes)
+// keepUnloadableAlertFileLocked stops a save from replacing an alerts.json
+// that was never loaded. Pulse then runs on default alert settings, and its
+// own alert identity migration saves those within seconds of starting, so the
+// thresholds and overrides in the old file would be gone without anyone having
+// changed a setting. Caller must hold c.mu.
+func (c *ConfigPersistence) keepUnloadableAlertFileLocked() error {
+	existing, err := readLimitedRegularFileFS(c.fs, c.alertFile, maxConfigSliceFileSizeBytes)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			// A fresh install has no alerts.json yet. It starts from the alert
-			// manager's factory configuration; a second literal here left out
-			// Docker container thresholds, so they loaded as Off. Activation
-			// is a stored decision, not a factory value: leaving it unset lets
-			// UpdateConfig keep a running manager's state.
-			config := alerts.DefaultAlertConfig()
-			config.ActivationState = ""
-			return &config, nil
-		}
-		return nil, err
+		return fmt.Errorf("existing alert configuration cannot be read, refusing to replace it: %w", err)
 	}
-
-	var config alerts.AlertConfig
-	if err := json.Unmarshal(data, &config); err != nil {
-		return nil, err
+	var loaded alerts.AlertConfig
+	if len(existing) == 0 || json.Unmarshal(alerts.MigrateLegacyHostKeys(existing), &loaded) == nil {
+		return nil
 	}
+	return c.preserveCorruptConfigFileLocked(c.alertFile)
+}
 
-	// For empty config files ({}), enable alerts by default
-	// This handles the case where the file exists but is empty
-	if string(data) == "{}" {
-		config.Enabled = true
-	}
-
-	// Load-specific: back-fill legacy alert schedule defaults for configs saved
+// backfillLegacyAlertFields fills in alert settings that raw, the JSON config was
+// decoded from, was written without. It applies to a saved alerts.json and to
+// the alerts section of a configuration backup: both come from older releases,
+// and saving a decoded copy turns every missing field into an explicit zero.
+func backfillLegacyAlertFields(raw []byte, config *alerts.AlertConfig) {
+	// Back-fill legacy alert schedule defaults for configs saved
 	// before these fields existed (pre-5.1.12). Because Go unmarshals a missing
 	// field to its zero value, we probe the raw JSON to distinguish "field
 	// absent" (apply default) from "explicitly set to 0/false" (preserve it).
@@ -1570,7 +1609,7 @@ func (c *ConfigPersistence) LoadAlertConfig() (*alerts.AlertConfig, error) {
 	}
 	var presence alertSchedulePresence
 	// Ignore error here as we've already unmarshaled successfully above.
-	if json.Unmarshal(data, &presence) == nil {
+	if json.Unmarshal(raw, &presence) == nil {
 		sched := presence.Schedule
 		if sched == nil || sched.Cooldown == nil {
 			config.Schedule.Cooldown = defaultSchedule.Cooldown
@@ -1601,7 +1640,7 @@ func (c *ConfigPersistence) LoadAlertConfig() (*alerts.AlertConfig, error) {
 			}
 		}
 
-		// Load-specific one-time recovery for flapping detection and alert TTL
+		// One-time recovery for flapping detection and alert TTL
 		// cleanup. Before f7ac26b573, every Thresholds-page save omitted these
 		// fields (the UI has no controls for them) and persisted false/0/0/0 to
 		// alerts.json. Recover factory noise-protection defaults once for
@@ -1626,24 +1665,7 @@ func (c *ConfigPersistence) LoadAlertConfig() (*alerts.AlertConfig, error) {
 		}
 	}
 
-	// Load-specific: NodeDefaults.Temperature normalization
-	config.NodeDefaults.Temperature = alerts.NormalizeHysteresisThreshold(config.NodeDefaults.Temperature, 80, 75, "node.temperature")
-
-	// Shared normalization (storage, host defaults, time thresholds, snapshots, backups, etc.)
-	normalizeAlertDefaults(&config)
-
-	// Load-specific: Default indicator thresholds for dashboard
-	if config.BackupDefaults.FreshHours <= 0 {
-		config.BackupDefaults.FreshHours = 24
-	}
-	if config.BackupDefaults.StaleHours <= 0 {
-		config.BackupDefaults.StaleHours = 72
-	}
-	if config.BackupDefaults.StaleHours < config.BackupDefaults.FreshHours {
-		config.BackupDefaults.StaleHours = config.BackupDefaults.FreshHours
-	}
-
-	// Load-specific migration: Set I/O metrics to Off (0) if they have old default
+	// One-time migration: Set I/O metrics to Off (0) if they have old default
 	// values. Every save writes the marker, so in a marked file these numbers are
 	// the user's own choice and must survive a restart.
 	if presence.AlertHygieneDefaultsMigrated == nil || !*presence.AlertHygieneDefaultsMigrated {
@@ -1659,6 +1681,58 @@ func (c *ConfigPersistence) LoadAlertConfig() (*alerts.AlertConfig, error) {
 		if config.GuestDefaults.NetworkOut != nil && config.GuestDefaults.NetworkOut.Trigger == 200 {
 			config.GuestDefaults.NetworkOut = &alerts.HysteresisThreshold{Trigger: 0, Clear: 0}
 		}
+	}
+}
+
+// LoadAlertConfig loads alert configuration from file
+func (c *ConfigPersistence) LoadAlertConfig() (*alerts.AlertConfig, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	data, err := readLimitedRegularFileFS(c.fs, c.alertFile, maxConfigSliceFileSizeBytes)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// A fresh install has no alerts.json yet. It starts from the alert
+			// manager's factory configuration; a second literal here left out
+			// Docker container thresholds, so they loaded as Off. Activation
+			// is a stored decision, not a factory value: leaving it unset lets
+			// UpdateConfig keep a running manager's state.
+			config := alerts.DefaultAlertConfig()
+			config.ActivationState = ""
+			return &config, nil
+		}
+		return nil, err
+	}
+	data = alerts.MigrateLegacyHostKeys(data)
+
+	var config alerts.AlertConfig
+	if err := json.Unmarshal(data, &config); err != nil {
+		return nil, err
+	}
+
+	// For empty config files ({}), enable alerts by default
+	// This handles the case where the file exists but is empty
+	if string(data) == "{}" {
+		config.Enabled = true
+	}
+
+	backfillLegacyAlertFields(data, &config)
+
+	// Load-specific: NodeDefaults.Temperature normalization
+	config.NodeDefaults.Temperature = alerts.NormalizeHysteresisThreshold(config.NodeDefaults.Temperature, 80, 75, "node.temperature")
+
+	// Shared normalization (storage, host defaults, time thresholds, snapshots, backups, etc.)
+	normalizeAlertDefaults(&config)
+
+	// Load-specific: Default indicator thresholds for dashboard
+	if config.BackupDefaults.FreshHours <= 0 {
+		config.BackupDefaults.FreshHours = 24
+	}
+	if config.BackupDefaults.StaleHours <= 0 {
+		config.BackupDefaults.StaleHours = 72
+	}
+	if config.BackupDefaults.StaleHours < config.BackupDefaults.FreshHours {
+		config.BackupDefaults.StaleHours = config.BackupDefaults.FreshHours
 	}
 
 	// A saved file without an activation state predates activation, when alerts
@@ -2279,6 +2353,15 @@ func (c *ConfigPersistence) saveNodesConfigLocked(pveInstances []PVEInstance, pb
 		}
 	}
 
+	// A file that cannot be read (wrong owner, disk error) started Pulse with an
+	// empty list, so the connections in it are missing here. No backup can be made
+	// of it either. An import replaces the list on purpose.
+	if c.tx == nil {
+		if _, err := c.fs.ReadFile(c.nodesFile); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("the saved connections cannot be read, refusing to replace them: %w", err)
+		}
+	}
+
 	config := NodesConfig{
 		PVEInstances: pveInstances,
 		PBSInstances: pbsInstances,
@@ -2436,6 +2519,9 @@ func (c *ConfigPersistence) loadNodesConfigLocked() (*NodesConfig, bool, error) 
 	}
 
 	plaintextMigrated := false
+	// Set while an unreadable file is still in place. It may be the only good
+	// copy of the connections, so nothing here may write over it.
+	unreadableInPlace := false
 	// Decrypt if crypto manager is available
 	if c.crypto != nil {
 		decrypted, err := c.crypto.Decrypt(data)
@@ -2465,13 +2551,17 @@ func (c *ConfigPersistence) loadNodesConfigLocked() (*NodesConfig, bool, error) 
 						// Move corrupted file out of the way with timestamp
 						corruptedFile := fmt.Sprintf("%s.corrupted-%s", c.nodesFile, time.Now().Format("20060102-150405"))
 						if renameErr := c.fs.Rename(c.nodesFile, corruptedFile); renameErr != nil {
-							log.Warn().Err(renameErr).Msg("Failed to rename corrupted file")
+							log.Warn().Err(renameErr).Str("backup", backupFile).
+								Msg("Failed to rename corrupted file. Leaving it in place and running from the backup")
+							unreadableInPlace = true
 						} else {
 							log.Warn().Str("corruptedFile", corruptedFile).Msg("Moved corrupted nodes config")
 						}
 
 						// Restore backup as current file
-						if writeErr := c.fs.WriteFile(c.nodesFile, backupData, 0600); writeErr != nil {
+						if unreadableInPlace {
+							// Keep it: the right encryption key may still open it.
+						} else if writeErr := c.fs.WriteFile(c.nodesFile, backupData, 0600); writeErr != nil {
 							log.Error().Err(writeErr).Msg("Failed to restore backup as current file")
 						} else {
 							log.Info().Msg("Successfully restored nodes config from backup")
@@ -2488,15 +2578,15 @@ func (c *ConfigPersistence) loadNodesConfigLocked() (*NodesConfig, bool, error) 
 
 						// Move corrupted file with timestamp for forensics
 						corruptedFile := fmt.Sprintf("%s.corrupted-%s", c.nodesFile, time.Now().Format("20060102-150405"))
+						// Create empty but valid config so system can start. Save it only
+						// once the unreadable file is out of the way.
+						emptyConfig := NodesConfig{PVEInstances: []PVEInstance{}, PBSInstances: []PBSInstance{}, PMGInstances: []PMGInstance{}}
 						if renameErr := c.fs.Rename(c.nodesFile, corruptedFile); renameErr != nil {
-							log.Warn().Err(renameErr).Msg("Failed to rename corrupted nodes config during recovery")
+							log.Warn().Err(renameErr).Msg("Failed to rename corrupted nodes config during recovery. Leaving it in place")
 						} else {
 							log.Warn().Str("corruptedFile", corruptedFile).Msg("Moved corrupted nodes config")
+							c.persistEmptyRecoveryConfig(&emptyConfig)
 						}
-
-						// Create empty but valid config so system can start
-						emptyConfig := NodesConfig{PVEInstances: []PVEInstance{}, PBSInstances: []PBSInstance{}, PMGInstances: []PMGInstance{}}
-						c.persistEmptyRecoveryConfig(&emptyConfig)
 
 						return &emptyConfig, false, nil
 					}
@@ -2510,15 +2600,15 @@ func (c *ConfigPersistence) loadNodesConfigLocked() (*NodesConfig, bool, error) 
 
 					// Move corrupted file with timestamp for forensics
 					corruptedFile := fmt.Sprintf("%s.corrupted-%s", c.nodesFile, time.Now().Format("20060102-150405"))
+					// Create empty but valid config so system can start. Save it only
+					// once the unreadable file is out of the way.
+					emptyConfig := NodesConfig{PVEInstances: []PVEInstance{}, PBSInstances: []PBSInstance{}, PMGInstances: []PMGInstance{}}
 					if renameErr := c.fs.Rename(c.nodesFile, corruptedFile); renameErr != nil {
-						log.Warn().Err(renameErr).Msg("Failed to rename corrupted nodes config during recovery")
+						log.Warn().Err(renameErr).Msg("Failed to rename corrupted nodes config during recovery. Leaving it in place")
 					} else {
 						log.Warn().Str("corruptedFile", corruptedFile).Msg("Moved corrupted nodes config")
+						c.persistEmptyRecoveryConfig(&emptyConfig)
 					}
-
-					// Create empty but valid config so system can start
-					emptyConfig := NodesConfig{PVEInstances: []PVEInstance{}, PBSInstances: []PBSInstance{}, PMGInstances: []PMGInstance{}}
-					c.persistEmptyRecoveryConfig(&emptyConfig)
 
 					return &emptyConfig, false, nil
 				}
@@ -2684,7 +2774,7 @@ func (c *ConfigPersistence) loadNodesConfigLocked() (*NodesConfig, bool, error) 
 		Bool("encrypted", c.crypto != nil).
 		Msg("Nodes configuration loaded")
 
-	return &config, migrationApplied, nil
+	return &config, migrationApplied && !unreadableInPlace, nil
 }
 
 // InitializeSystemSettings creates first-run settings without replacing existing
@@ -2953,6 +3043,15 @@ func (c *ConfigPersistence) saveSystemSettingsLocked(settings SystemSettings, cl
 	return nil
 }
 
+// savedSSOConfig is sso.enc as it is on disk. LegacyOIDCImported records that v6
+// saved the file, so it is newer than any oidc.enc beside it, whatever the file
+// times say. v5 drops the mark when it writes the file again. It belongs to the
+// file alone, not to the settings that are exported or compared.
+type savedSSOConfig struct {
+	*SSOConfig
+	LegacyOIDCImported bool `json:"legacyOidcImported,omitempty"`
+}
+
 // SaveSSOConfig stores SSO settings, encrypting them when a crypto manager is available.
 func (c *ConfigPersistence) SaveSSOConfig(settings *SSOConfig) error {
 	c.mu.Lock()
@@ -2984,7 +3083,7 @@ func (c *ConfigPersistence) SaveSSOConfig(settings *SSOConfig) error {
 		clone.DefaultProviderID = ""
 	}
 
-	data, err := json.Marshal(clone)
+	data, err := json.Marshal(savedSSOConfig{SSOConfig: clone, LegacyOIDCImported: true})
 	if err != nil {
 		return fmt.Errorf("marshal sso config: %w", err)
 	}
@@ -3037,8 +3136,8 @@ func (c *ConfigPersistence) loadSSOConfigLocked(allowLegacy, readOnly bool) (*SS
 	// A present file must contain a settings object. Decoding JSON null into a
 	// struct succeeds with a zero value, which would look like known-empty
 	// authority and could even be rewritten by the plaintext migration below.
-	var settings *SSOConfig
-	migratedPlaintext, _, err := loadEncryptedJSONLocked(c, c.ssoFile, &settings, "sso config")
+	var saved *savedSSOConfig
+	migratedPlaintext, _, err := loadEncryptedJSONLocked(c, c.ssoFile, &saved, "sso config")
 	if err != nil {
 		if os.IsNotExist(err) {
 			if allowLegacy {
@@ -3048,12 +3147,17 @@ func (c *ConfigPersistence) loadSSOConfigLocked(allowLegacy, readOnly bool) (*SS
 		}
 		return nil, err
 	}
-	if settings == nil {
+	if saved == nil {
 		return nil, errors.New("decode sso config: expected a settings object")
+	}
+	settings := saved.SSOConfig
+	if settings == nil {
+		settings = &SSOConfig{}
+		saved.SSOConfig = settings
 	}
 
 	if migratedPlaintext && !readOnly {
-		jsonData, err := json.Marshal(settings)
+		jsonData, err := json.Marshal(saved)
 		if err != nil {
 			return nil, fmt.Errorf("marshal sso config migration rewrite: %w", err)
 		}
@@ -3062,8 +3166,118 @@ func (c *ConfigPersistence) loadSSOConfigLocked(allowLegacy, readOnly bool) (*SS
 		}
 	}
 
+	if allowLegacy && !saved.LegacyOIDCImported {
+		settings = c.applyNewerLegacyOIDCConfigLocked(settings, readOnly)
+	}
+
 	log.Info().Str("file", c.ssoFile).Int("providers", len(settings.Providers)).Msg("SSO configuration loaded")
 	return settings, nil
+}
+
+// applyNewerLegacyOIDCConfigLocked refreshes the saved legacy provider from
+// oidc.enc when that file was written after sso.enc. Pulse v5.1 copied oidc.enc
+// into sso.enc at startup but kept signing users in from, and saving OIDC
+// changes to, oidc.enc alone, so its sso.enc can be out of date. v6
+// never writes oidc.enc, so anything saved in v6 is newer and stays as it is.
+// Every v6 save marks the file, because copying a data directory can reorder
+// the file times; they only decide for a file without the mark.
+func (c *ConfigPersistence) applyNewerLegacyOIDCConfigLocked(settings *SSOConfig, readOnly bool) *SSOConfig {
+	oidcInfo, err := c.fs.Stat(c.oidcFile)
+	if err != nil {
+		return settings
+	}
+	ssoInfo, err := c.fs.Stat(c.ssoFile)
+	if err != nil {
+		return settings
+	}
+	if !oidcInfo.ModTime().After(ssoInfo.ModTime()) {
+		return c.applyLegacyOIDCEnvLimitsLocked(settings, readOnly)
+	}
+
+	var legacy *OIDCConfig
+	if _, _, err := loadEncryptedJSONLocked(c, c.oidcFile, &legacy, "legacy oidc config"); err != nil || legacy == nil {
+		log.Warn().Err(err).Str("file", c.oidcFile).Msg("Legacy OIDC config is newer than the SSO configuration but could not be read; keeping the saved SSO configuration")
+		return settings
+	}
+	applyLegacyOIDCEnvOverrides(legacy)
+
+	updated := settings.Clone()
+	existing := updated.GetProvider(LegacyOIDCProviderID)
+	provider, ok := LegacyOIDCProviderFromConfig(legacy, "", false)
+	switch {
+	case ok && existing != nil:
+		// Presentation fields have no v5 equivalent; keep the saved ones.
+		provider.Name = existing.Name
+		provider.DisplayName = existing.DisplayName
+		provider.IconURL = existing.IconURL
+		provider.Priority = existing.Priority
+		*existing = *provider
+	case ok:
+		updated.Providers = append(updated.Providers, *provider)
+		if updated.DefaultProviderID == "" {
+			updated.DefaultProviderID = provider.ID
+		}
+	case existing != nil && existing.Enabled && !legacy.Enabled:
+		existing.Enabled = false
+	default:
+		return settings
+	}
+
+	c.saveLegacyOIDCImportLocked(updated, readOnly)
+	log.Info().Str("from", c.oidcFile).Str("to", c.ssoFile).Msg("Refreshed the SSO configuration from newer legacy OIDC settings")
+	return updated
+}
+
+// applyLegacyOIDCEnvLimitsLocked restores the OIDC_ALLOWED_* limits that v5
+// enforced from the environment and did not write to the copy it made in
+// sso.enc. They apply only while that copy is still what oidc.enc holds: a
+// provider that was changed in v6 keeps what was chosen there.
+func (c *ConfigPersistence) applyLegacyOIDCEnvLimitsLocked(settings *SSOConfig, readOnly bool) *SSOConfig {
+	existing := settings.GetProvider(LegacyOIDCProviderID)
+	if existing == nil || !existing.Enabled || existing.OIDC == nil {
+		return settings
+	}
+	var legacy *OIDCConfig
+	if _, _, err := loadEncryptedJSONLocked(c, c.oidcFile, &legacy, "legacy oidc config"); err != nil || legacy == nil {
+		log.Warn().Err(err).Str("file", c.oidcFile).Msg("Legacy OIDC config could not be read; limits set only by OIDC_ALLOWED_* variables are not applied")
+		return settings
+	}
+	copied, ok := LegacyOIDCProviderFromConfig(legacy, "", false)
+	if !ok || copied.OIDC.IssuerURL != strings.TrimSpace(existing.OIDC.IssuerURL) ||
+		copied.OIDC.ClientID != strings.TrimSpace(existing.OIDC.ClientID) ||
+		!slices.Equal(copied.AllowedGroups, existing.AllowedGroups) ||
+		!slices.Equal(copied.AllowedDomains, existing.AllowedDomains) ||
+		!slices.Equal(copied.AllowedEmails, existing.AllowedEmails) {
+		return settings
+	}
+	applyLegacyOIDCEnvOverrides(legacy)
+	if slices.Equal(legacy.AllowedGroups, copied.AllowedGroups) &&
+		slices.Equal(legacy.AllowedDomains, copied.AllowedDomains) &&
+		slices.Equal(legacy.AllowedEmails, copied.AllowedEmails) {
+		return settings
+	}
+
+	updated := settings.Clone()
+	provider := updated.GetProvider(LegacyOIDCProviderID)
+	provider.AllowedGroups = append([]string{}, legacy.AllowedGroups...)
+	provider.AllowedDomains = append([]string{}, legacy.AllowedDomains...)
+	provider.AllowedEmails = append([]string{}, legacy.AllowedEmails...)
+	c.saveLegacyOIDCImportLocked(updated, readOnly)
+	log.Info().Str("file", c.ssoFile).Msg("Applied the OIDC_ALLOWED_* limits from the environment to the migrated single sign-on provider")
+	return updated
+}
+
+func (c *ConfigPersistence) saveLegacyOIDCImportLocked(settings *SSOConfig, readOnly bool) {
+	if readOnly {
+		return
+	}
+	jsonData, err := json.Marshal(savedSSOConfig{SSOConfig: settings, LegacyOIDCImported: true})
+	if err == nil {
+		err = rewriteEncryptedJSONLocked(c, c.ssoFile, jsonData, "legacy oidc settings to sso config")
+	}
+	if err != nil {
+		log.Warn().Err(err).Str("file", c.ssoFile).Msg("Failed to save legacy OIDC settings to the SSO configuration; using them for this run")
+	}
 }
 
 func (c *ConfigPersistence) loadLegacyOIDCConfigAsSSOLocked(readOnly bool) (*SSOConfig, error) {
@@ -3079,6 +3293,7 @@ func (c *ConfigPersistence) loadLegacyOIDCConfigAsSSOLocked(readOnly bool) (*SSO
 		return nil, errors.New("decode legacy oidc config: expected a settings object")
 	}
 
+	applyLegacyOIDCEnvOverrides(legacy)
 	settings, ok := LegacyOIDCConfigToSSOConfig(legacy, "")
 	if !ok {
 		if legacy.Enabled {
@@ -3088,7 +3303,7 @@ func (c *ConfigPersistence) loadLegacyOIDCConfigAsSSOLocked(readOnly bool) (*SSO
 	}
 
 	if !readOnly {
-		jsonData, err := json.Marshal(settings)
+		jsonData, err := json.Marshal(savedSSOConfig{SSOConfig: settings, LegacyOIDCImported: true})
 		if err != nil {
 			return nil, fmt.Errorf("marshal legacy oidc migration: %w", err)
 		}
@@ -3458,6 +3673,28 @@ type AIFindingRecord struct {
 	NoticeSeverity string    `json:"notice_severity,omitempty"`
 	NoticeOwed     string    `json:"notice_owed,omitempty"`
 	NoticeAt       time.Time `json:"notice_at,omitzero"`
+
+	Impact                     string                              `json:"impact,omitempty"`
+	PreviousResolvedFixSummary string                              `json:"previous_resolved_fix_summary,omitempty"`
+	CapacityForecast           *CapacityForecastRecord             `json:"capacity_forecast,omitempty"`
+	ObjectiveContext           *aicontracts.PatrolObjectiveContext `json:"objective_context,omitempty"`
+}
+
+// CapacityForecastRecord stores ai.CapacityForecast.
+type CapacityForecastRecord struct {
+	Metric      string  `json:"metric,omitempty"`
+	CurrentPct  float64 `json:"current_pct"`
+	DailyChange float64 `json:"daily_change"`
+	DaysToFull  int     `json:"days_to_full"`
+}
+
+// PatrolFindingAssessmentRecord stores ai.PatrolFindingAssessment.
+type PatrolFindingAssessmentRecord struct {
+	FindingID  string    `json:"finding_id"`
+	Verdict    string    `json:"verdict"`
+	Evidence   string    `json:"evidence"`
+	Reason     string    `json:"reason"`
+	AssessedAt time.Time `json:"assessed_at"`
 }
 
 type aiFindingRecordAlias AIFindingRecord
@@ -3899,11 +4136,13 @@ type PatrolRunRecord struct {
 	ResolvedFindings int      `json:"resolved_findings"`
 	FindingsSummary  string   `json:"findings_summary"`
 	FindingIDs       []string `json:"finding_ids"`
-	ErrorCount       int      `json:"error_count"`
-	Status           string   `json:"status"` // "healthy", "issues_found", "critical", "error"
-	ErrorCode        string   `json:"error_code,omitempty"`
-	ErrorSummary     string   `json:"error_summary,omitempty"`
-	ErrorDetail      string   `json:"error_detail,omitempty"`
+	// What Patrol concluded about each finding it reviewed
+	FindingAssessments []PatrolFindingAssessmentRecord `json:"finding_assessments,omitempty"`
+	ErrorCount         int                             `json:"error_count"`
+	Status             string                          `json:"status"` // "healthy", "issues_found", "critical", "error"
+	ErrorCode          string                          `json:"error_code,omitempty"`
+	ErrorSummary       string                          `json:"error_summary,omitempty"`
+	ErrorDetail        string                          `json:"error_detail,omitempty"`
 	// Triage stats
 	TriageFlags      int  `json:"triage_flags"`
 	TriageSkippedLLM bool `json:"triage_skipped_llm,omitempty"`
@@ -3949,6 +4188,7 @@ type patrolRunRecordJSON struct {
 	ResolvedFindings          int                                 `json:"resolved_findings"`
 	FindingsSummary           string                              `json:"findings_summary"`
 	FindingIDs                []string                            `json:"finding_ids"`
+	FindingAssessments        []PatrolFindingAssessmentRecord     `json:"finding_assessments,omitempty"`
 	ErrorCount                int                                 `json:"error_count"`
 	Status                    string                              `json:"status"`
 	ErrorCode                 string                              `json:"error_code,omitempty"`
@@ -4043,6 +4283,7 @@ func (r PatrolRunRecord) MarshalJSON() ([]byte, error) {
 		ResolvedFindings:          normalized.ResolvedFindings,
 		FindingsSummary:           normalized.FindingsSummary,
 		FindingIDs:                normalized.FindingIDs,
+		FindingAssessments:        normalized.FindingAssessments,
 		ErrorCount:                normalized.ErrorCount,
 		Status:                    normalized.Status,
 		ErrorCode:                 normalized.ErrorCode,
@@ -4098,6 +4339,7 @@ func (r *PatrolRunRecord) UnmarshalJSON(data []byte) error {
 		ResolvedFindings:          payload.ResolvedFindings,
 		FindingsSummary:           payload.FindingsSummary,
 		FindingIDs:                payload.FindingIDs,
+		FindingAssessments:        payload.FindingAssessments,
 		ErrorCount:                payload.ErrorCount,
 		Status:                    payload.Status,
 		ErrorCode:                 payload.ErrorCode,
@@ -4152,6 +4394,7 @@ type AIUsageEventRecord struct {
 	TargetType               string    `json:"target_type,omitempty"`
 	TargetID                 string    `json:"target_id,omitempty"`
 	FindingID                string    `json:"finding_id,omitempty"`
+	SessionID                string    `json:"session_id,omitempty"`
 }
 
 const (
