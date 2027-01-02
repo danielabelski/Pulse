@@ -1471,24 +1471,17 @@ jobs:
           path: ${{ runner.temp }}/go-stdlib-gocache
           key: ${{ steps.stdlib-cache.outputs.cache-primary-key }}
 
-      # Go deletes cache entries unused for five days whenever trim.txt is over a
-      # day old. Restored caches keep their old times, so the first Go command
-      # would trim objects that suites running beside it are reading. Mark the
-      # cache as just trimmed. This job never grows it enough to need a trim.
       - name: Seed Go build cache with stdlib objects
         continue-on-error: true
         run: |
           set -euo pipefail
           stdlib_cache="${RUNNER_TEMP}/go-stdlib-gocache"
-          go_cache="$(go env GOCACHE)"
-          if [ -z "$go_cache" ] || [ "$go_cache" = "off" ]; then
-            exit 0
-          fi
-          mkdir -p "$go_cache"
-          date +%s > "$go_cache/trim.txt"
           if [ -d "$stdlib_cache" ] && [ -n "$(ls -A "$stdlib_cache")" ]; then
-            date +%s > "$stdlib_cache/trim.txt"
-            cp -rn "$stdlib_cache"/. "$go_cache"/
+            go_cache="$(go env GOCACHE)"
+            if [ -n "$go_cache" ] && [ "$go_cache" != "off" ]; then
+              mkdir -p "$go_cache"
+              cp -rn "$stdlib_cache"/. "$go_cache"/
+            fi
           fi
 
       - name: Provide frontend embed stub
