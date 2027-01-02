@@ -19,6 +19,16 @@ SELECTOR = ROOT / "scripts/select-go-test-compile-packages.py"
 SPEC = importlib.util.spec_from_file_location("go_compile_selection", SELECTOR)
 SELECTION = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SELECTION)
+# compile-go-tests.sh prunes the Go build cache when either of these is set. The
+# fixtures here use the cache that the smoke suites beside them share, so a prune
+# deletes objects those suites are reading. test_compile_go_fixture_cache.py
+# covers pruning, in a cache of its own.
+PRUNE_SWITCHES = ("GITHUB_ACTIONS", "PULSE_GO_COMPILE_PRUNE_CACHE")
+
+
+def compile_environment(**environment):
+    inherited = {name: value for name, value in os.environ.items() if name not in PRUNE_SWITCHES}
+    return {**inherited, **environment}
 
 
 def job(source, name):
@@ -50,8 +60,8 @@ class GoTestCompilationTest(unittest.TestCase):
             sentinel = root / "executed"
             result = subprocess.run(
                 ["bash", str(COMPILER)], cwd=root,
-                env={**os.environ, "GOWORK": "off", "GOPROXY": "off", "CI_COMPILE_SENTINEL": str(sentinel),
-                     **environment},
+                env=compile_environment(GOWORK="off", GOPROXY="off", CI_COMPILE_SENTINEL=str(sentinel),
+                                        **environment),
                 capture_output=True, text=True, timeout=120,
             )
             self.assertFalse(sentinel.exists(), "compile-only admission executed fixture code")
@@ -75,6 +85,17 @@ func TestMustNotExecute(t *testing.T) { t.Fatal("child test must not execute") }
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("example.invalid/compileproof/child", result.stdout)
         self.assertIn("runtime tests remain required", result.stdout)
+
+    def test_fixture_compiles_leave_the_shared_build_cache_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            other = Path(directory) / "00" / ("0" * 64 + "-d")
+            other.parent.mkdir()
+            other.write_text("read by another suite")
+            with patch.dict(os.environ, {"GOCACHE": directory, "GITHUB_ACTIONS": "true",
+                                         "PULSE_GO_COMPILE_PRUNE_CACHE": "1"}):
+                result = self.compile_fixture({"probe_test.go": "package compileproof\n"})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(other.exists(), "a fixture compile pruned the shared Go build cache")
 
     def test_rejects_a_test_only_removed_api_before_runtime(self):
         result = self.compile_fixture({
@@ -520,10 +541,10 @@ func ExampleMustNotExecute() { record(); panic("must not execute") }
             sentinel = Path(evidence) / "executed"
             result = subprocess.run(
                 ["bash", str(self.root / "scripts/compile-go-tests.sh")], cwd=self.root,
-                env={**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GOWORK": "off", "GOPROXY": "off",
-                     "CI_COMPILE_SENTINEL": str(sentinel),
-                     "PULSE_GO_COMPILE_BASE": base or self.base, "PULSE_GO_COMPILE_HEAD": head,
-                     **environment},
+                env=compile_environment(**{"GITHUB_EVENT_NAME": "pull_request", "GOWORK": "off", "GOPROXY": "off",
+                                           "CI_COMPILE_SENTINEL": str(sentinel),
+                                           "PULSE_GO_COMPILE_BASE": base or self.base,
+                                           "PULSE_GO_COMPILE_HEAD": head, **environment}),
                 capture_output=True, text=True, timeout=120,
             )
             self.assertFalse(sentinel.exists(), "compile gate executed fixture code")
