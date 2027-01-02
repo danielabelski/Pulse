@@ -1080,6 +1080,45 @@ describe('alert destinations delivery paused copy', () => {
       actionLabel: 'Use base URL',
       suggestedUrl: 'https://apprise.internal:8000',
     });
+    expect(
+      getAlertDestinationsAppriseServerUrlNotice(
+        'https://apprise.internal:8000/apprise%2Fcfg%2Fops%2F',
+        false,
+      ),
+    ).toEqual({
+      message:
+        'Use the base Apprise server URL, not the web UI config path. Set Config key below so Pulse posts to /notify/<config key>.',
+      actionLabel: 'Move key to Config key',
+      suggestedUrl: 'https://apprise.internal:8000/apprise',
+      suggestedConfigKey: 'ops',
+    });
+    // Regression for Code Scanning #395 (ReDoS): long repeated hyphenated hosts,
+    // dotted email-like targets, and encoded slash tails must complete in linear time.
+    expect(
+      getAlertDestinationsAppriseServerUrlIssue('https://your-apprise-server-1.example.com:8000')
+        ?.message,
+    ).toContain('Replace the placeholder');
+    expect(
+      getAlertDestinationsAppriseServerUrlIssue('https://your-appriseserver.example.com:8000'),
+    ).toBeNull();
+    const start = performance.now();
+    expect(
+      getAlertDestinationsAppriseServerUrlIssue(`https://your-apprise${'-a'.repeat(40)}!:8000`),
+    ).toBeNull();
+    expect(
+      getAlertDestinationsAppriseTargetsNotice({
+        enabled: true,
+        mode: 'cli',
+        targets: [`a@${'.'.repeat(4000)}!`],
+      }),
+    ).toContain('must include a service scheme');
+    expect(
+      getAlertDestinationsAppriseServerUrlNotice(
+        `https://apprise.internal:8000/notify/${'%2f'.repeat(200)}ops`,
+        false,
+      ),
+    ).toBeNull();
+    expect(performance.now() - start).toBeLessThan(100);
   });
 
   it('catches Apprise config key, API key/header, and delivery target setup mistakes', () => {
