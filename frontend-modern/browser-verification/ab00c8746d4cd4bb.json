@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "base_sha": "09181256a5bdf7e91d7524d7f2b020cd97f2b54f",
+  "verified_at": "2027-01-02T18:11:50Z",
+  "result": "passed",
+  "changed_paths": [
+    "frontend-modern/src/components/Alerts/alertResourceTableModel.ts",
+    "frontend-modern/src/components/Infrastructure/ResourceDetailDrawerOverviewTab.tsx",
+    "frontend-modern/src/components/Storage/StoragePoolRow.tsx",
+    "frontend-modern/src/features/storageBackups/storageBarPresentation.ts",
+    "frontend-modern/src/features/truenas/TrueNASProtectionTable.tsx",
+    "frontend-modern/src/types/resource.ts"
+  ],
+  "content_sha256": {
+    "frontend-modern/src/components/Alerts/alertResourceTableModel.ts": "9b6737e0ea0f05e5baec83856541c3911674e800dd9966872517d2994da0b3e3",
+    "frontend-modern/src/components/Infrastructure/ResourceDetailDrawerOverviewTab.tsx": "f6b387b0ef8ddb22d23121a4c62369d65ca0d6fcc73035dad566c9663db1501b",
+    "frontend-modern/src/components/Storage/StoragePoolRow.tsx": "8f9c62ba0ba8a51a10a835457d2ffa49ccc95292387668db2e8c9aefd586ca4d",
+    "frontend-modern/src/features/storageBackups/storageBarPresentation.ts": "355ea0af32d0e0c3b01f2ac06bd7d6b1c0a410fdb0d535b3843645a5e3fe0586",
+    "frontend-modern/src/features/truenas/TrueNASProtectionTable.tsx": "ac5700f8de58ee09a2cad80606060bbe63d528a043c26e9186150ba3bf9c07c5",
+    "frontend-modern/src/types/resource.ts": "608297567312339a1ee9e4a3b2024863eb69708ca38fc6817487bb79705b1a0c"
+  },
+  "routes": [
+    "/truenas/overview",
+    "/truenas/vms",
+    "/truenas/shares",
+    "/truenas/services",
+    "/truenas/protection",
+    "/truenas/storage",
+    "/proxmox/overview",
+    "/proxmox/storage",
+    "/proxmox/backups",
+    "/proxmox/mail",
+    "/alerts/overview",
+    "/map"
+  ],
+  "viewports": [
+    {
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "states": [
+    "A local build of the merged source with simulated data, Chromium.",
+    "Proxmox Storage shows primary-vault at 29%, and its drawer chart ends on 28.7%.",
+    "TrueNAS Protection lists a finished replication with its completion time. The tank pool reads 57% and its chart ends on 56.7%.",
+    "The Mail Gateway drawer charts CPU, memory and disk. Alerts, Map and Proxmox Overview render.",
+    "No page errors and no horizontal overflow at either width."
+  ],
+  "interactions": [
+    "Opened every route at both widths.",
+    "Opened the drawers of windows-lab, the Media share, primary-vault, mail-gateway-us and the tank pool at both widths.",
+    "Opened the details of the replicate-tank-media replication at 1440 px."
+  ]
+}
