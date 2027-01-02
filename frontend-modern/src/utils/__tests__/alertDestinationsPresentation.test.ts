@@ -58,6 +58,7 @@ import {
   getAlertDestinationsAppriseServerUrlIssue,
   getAlertDestinationsAppriseServerUrlNotice,
   getAlertDestinationsAppriseTargetsHelp,
+  getAlertDestinationsAppriseTargetsNotice,
   getAlertDestinationsAppriseTestLabel,
   getAlertDestinationsAppriseTestError,
   getAlertDestinationsAppriseTestFailure,
@@ -1005,6 +1006,194 @@ describe('alert destinations delivery paused copy', () => {
         skipTlsVerify: false,
       }),
     ).toBe('API key header name must use standard HTTP header characters without spaces.');
+  });
+
+  it('catches wrapped/duplicate/command Apprise server URLs, placeholders, port 0, metadata IPs, and web UI paths', () => {
+    expect(getAlertDestinationsAppriseServerUrlIssue('"https://apprise.internal:8000"')).toEqual({
+      message: 'Remove surrounding quotes or brackets from the Apprise server URL.',
+      actionLabel: 'Use URL',
+      suggestedUrl: 'https://apprise.internal:8000',
+    });
+    expect(getAlertDestinationsAppriseServerUrlIssue('<https://apprise.internal:8000>')).toEqual({
+      message: 'Remove surrounding quotes or brackets from the Apprise server URL.',
+      actionLabel: 'Use URL',
+      suggestedUrl: 'https://apprise.internal:8000',
+    });
+    expect(
+      getAlertDestinationsAppriseServerUrlIssue('https://https://apprise.internal:8000'),
+    ).toEqual({
+      message: 'Apprise server URL starts with a duplicate scheme.',
+      actionLabel: 'Use URL',
+      suggestedUrl: 'https://apprise.internal:8000',
+    });
+    expect(
+      getAlertDestinationsAppriseServerUrlIssue(
+        'curl -X POST https://apprise.internal:8000/notify/ops',
+      ),
+    ).toEqual({
+      message: 'Paste only the Apprise server URL, not the full command.',
+      actionLabel: 'Use URL',
+      suggestedUrl: 'https://apprise.internal:8000/notify/ops',
+    });
+    expect(
+      getAlertDestinationsAppriseServerUrlIssue('https://<apprise-host>:8000')?.message,
+    ).toContain('Replace the placeholder');
+    expect(
+      getAlertDestinationsAppriseServerUrlIssue('https://your-apprise-host:8000')?.message,
+    ).toContain('Replace the placeholder');
+    expect(
+      getAlertDestinationsAppriseServerUrlIssue('https://apprise.internal:0')?.message,
+    ).toContain('port must be between 1 and 65535');
+    for (const metadataUrl of [
+      'http://100.100.100.200',
+      'http://192.0.0.192',
+      'http://168.63.129.16',
+      'http://[fd00:ec2::254]',
+      'http://[fd20:ce::254]',
+    ]) {
+      expect(getAlertDestinationsAppriseServerUrlIssue(metadataUrl)?.message).toContain(
+        'cloud metadata endpoints',
+      );
+    }
+    // Host-without-scheme must not suggest a blocked or invalid URL.
+    expect(getAlertDestinationsAppriseServerUrlIssue('0.0.0.0:8000')).toEqual({
+      message: 'Apprise server URL must start with http:// or https://.',
+    });
+    expect(getAlertDestinationsAppriseServerUrlIssue('apprise.internal:0')).toEqual({
+      message: 'Apprise server URL must start with http:// or https://.',
+    });
+
+    expect(
+      getAlertDestinationsAppriseServerUrlNotice('https://apprise.internal:8000/cfg/ops', false),
+    ).toEqual({
+      message:
+        'Use the base Apprise server URL, not the web UI config path. Set Config key below so Pulse posts to /notify/<config key>.',
+      actionLabel: 'Move key to Config key',
+      suggestedUrl: 'https://apprise.internal:8000',
+      suggestedConfigKey: 'ops',
+    });
+    expect(
+      getAlertDestinationsAppriseServerUrlNotice('https://apprise.internal:8000/details', false),
+    ).toEqual({
+      message:
+        'Use the base Apprise server URL without /details. Pulse appends /notify (or /notify/<config key>) automatically.',
+      actionLabel: 'Use base URL',
+      suggestedUrl: 'https://apprise.internal:8000',
+    });
+  });
+
+  it('catches Apprise config key, API key/header, and delivery target setup mistakes', () => {
+    expect(getAlertDestinationsAppriseConfigKeyIssue('"ops"')).toEqual({
+      message: 'Remove surrounding quotes from the Apprise config key.',
+      actionLabel: 'Use "ops"',
+      suggestedValue: 'ops',
+    });
+    expect(getAlertDestinationsAppriseConfigKeyIssue('/cfg/ops/')).toEqual({
+      message: 'Enter only the config key without /cfg/.',
+      actionLabel: 'Use "ops"',
+      suggestedValue: 'ops',
+    });
+    expect(
+      getAlertDestinationsAppriseConfigKeyIssue('https://apprise.internal:8000/cfg/homelab'),
+    ).toEqual({
+      message: 'Enter only the config key, not the full Apprise URL.',
+      actionLabel: 'Use "homelab"',
+      suggestedValue: 'homelab',
+    });
+    expect(getAlertDestinationsAppriseConfigKeyIssue('/homelab/')).toEqual({
+      message: 'Enter only the config key without leading or trailing slashes.',
+      actionLabel: 'Use "homelab"',
+      suggestedValue: 'homelab',
+    });
+    expect(getAlertDestinationsAppriseConfigKeyIssue('<config-key>')?.message).toContain(
+      'Replace the placeholder',
+    );
+    expect(getAlertDestinationsAppriseConfigKeyIssue('your-config-key')?.message).toContain(
+      'Replace the placeholder',
+    );
+
+    for (const reserved of ['Content-Type', 'host', 'Content-Length', 'Accept']) {
+      expect(getAlertDestinationsAppriseApiKeyHeaderIssue(reserved)).toContain(
+        'not a reserved HTTP header',
+      );
+    }
+
+    expect(
+      getAlertDestinationsAppriseApiKeyIssue({
+        enabled: true,
+        mode: 'http',
+        serverUrl: 'https://apprise.internal:8000',
+        apiKey: '<api-key>',
+        hasApiKey: false,
+        skipTlsVerify: false,
+      }),
+    ).toContain('Replace the placeholder');
+
+    expect(
+      getAlertDestinationsAppriseTargetsNotice({
+        enabled: true,
+        mode: 'cli',
+        targets: ['tgram://bot/123 discord://id/tok'],
+      }),
+    ).toContain('Targets cannot contain spaces');
+    expect(
+      getAlertDestinationsAppriseTargetsNotice({
+        enabled: true,
+        mode: 'cli',
+        targets: ['"tgram://bot/123"'],
+      }),
+    ).toContain('Remove surrounding quotes or brackets');
+    expect(
+      getAlertDestinationsAppriseTargetsNotice({
+        enabled: true,
+        mode: 'cli',
+        targets: ['tgram://<bot-token>/<chat-id>'],
+      }),
+    ).toContain('Replace placeholders');
+    expect(
+      getAlertDestinationsAppriseTargetsNotice({
+        enabled: true,
+        mode: 'cli',
+        targets: ['alerts@example.com'],
+      }),
+    ).toContain('Prefix email targets with mailto://');
+    expect(
+      getAlertDestinationsAppriseTargetsNotice({
+        enabled: true,
+        mode: 'cli',
+        targets: ['mailto:alerts@example.com'],
+      }),
+    ).toContain('Prefix email targets with mailto://');
+    expect(
+      getAlertDestinationsAppriseTargetsNotice({
+        enabled: true,
+        mode: 'http',
+        targets: ['discord/123/abc'],
+      }),
+    ).toContain('must include a service scheme');
+    expect(
+      getAlertDestinationsAppriseTargetsNotice({
+        enabled: true,
+        mode: 'cli',
+        targets: [
+          'ops=tgram://bot-token/12345',
+          'mailto://user:pass@example.com?name=Pulse Alerts',
+        ],
+      }),
+    ).toBeNull();
+    expect(
+      getAlertDestinationsAppriseBlockingIssue({
+        enabled: true,
+        mode: 'http',
+        targets: ['alerts@example.com'],
+        serverUrl: 'https://apprise.internal:8000',
+        configKey: '',
+        apiKey: '',
+        apiKeyHeader: 'X-API-KEY',
+        hasApiKey: false,
+        skipTlsVerify: false,
+      }),
+    ).toContain('Prefix email targets with mailto://');
   });
 
   it('requires re-entering a saved Apprise API key when server origin or TLS verification weakens', () => {
