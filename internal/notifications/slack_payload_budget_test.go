@@ -47,6 +47,12 @@ func validateSlackWebhookPayload(raw []byte) error {
 				if !ok {
 					return fmt.Errorf("%s[%d] header missing text object", path, i)
 				}
+				if t, _ := textObj["type"].(string); t != "plain_text" {
+					return fmt.Errorf("%s[%d] header text.type must be plain_text (got %q)", path, i, t)
+				}
+				if _, hasVerbatim := textObj["verbatim"]; hasVerbatim {
+					return fmt.Errorf("%s[%d] header plain_text must not include verbatim", path, i)
+				}
 				txt, _ := textObj["text"].(string)
 				if strings.TrimSpace(txt) == "" {
 					return fmt.Errorf("%s[%d] header text is blank", path, i)
@@ -148,11 +154,9 @@ func validateSlackWebhookPayload(raw []byte) error {
 			}
 		}
 	}
-	_, hasBlocks := body["blocks"]
-	_, hasAttachments := body["attachments"]
 	text, _ := body["text"].(string)
-	if !hasBlocks && !hasAttachments && strings.TrimSpace(text) == "" {
-		return fmt.Errorf("no_text: message has no text, blocks, or attachments")
+	if !hasSlackRenderableContent(body) && strings.TrimSpace(text) == "" {
+		return fmt.Errorf("no_text: message has no text, blocks, or renderable attachments")
 	}
 	return nil
 }
@@ -279,6 +283,39 @@ func TestFitSlackPayloadEmptyBlocksFallsBackToText(t *testing.T) {
 	}
 	if decoded["text"] != "Pulse Alert" {
 		t.Fatalf("fallback text = %v, want Pulse Alert", decoded["text"])
+	}
+}
+
+func TestFitSlackPayloadFixesInvalidBlockShapesAndEmptyAttachments(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "header mrkdwn and verbatim coerced to plain_text",
+			raw:  `{"blocks":[{"type":"header","text":{"type":"mrkdwn","text":"Alert","verbatim":true}}]}`,
+		},
+		{
+			name: "null context elements and non-object section text dropped",
+			raw:  `{"text":"fallback","blocks":[{"type":"context","elements":null},{"type":"section","text":"not-an-object","fields":"bad"}]}`,
+		},
+		{
+			name: "empty attachment blocks triggers Pulse Alert fallback",
+			raw:  `{"text":"","attachments":[{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"   "}}]}]}`,
+		},
+		{
+			name: "empty attachments array triggers Pulse Alert fallback",
+			raw:  `{"text":"   ","attachments":[],"blocks":null}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fitted := fitSlackPayload([]byte(tc.raw))
+			if err := validateSlackWebhookPayload(fitted); err != nil {
+				t.Fatalf("fitted payload failed validation: %v\npayload: %s", err, fitted)
+			}
+		})
 	}
 }
 

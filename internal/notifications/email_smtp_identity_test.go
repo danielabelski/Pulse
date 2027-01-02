@@ -326,7 +326,17 @@ func strictSMTPReceiver(t *testing.T, mode, authLine string, ehloReplyCode int) 
 								return
 							}
 						} else if authLine != "" {
-							if conn.PrintfLine("250-strict.mx.example.test\r\n250 %s", authLine) != nil {
+							lines := strings.Split(authLine, "\n")
+							var reply strings.Builder
+							reply.WriteString("250-strict.mx.example.test")
+							for i, l := range lines {
+								sep := "-"
+								if i == len(lines)-1 {
+									sep = " "
+								}
+								reply.WriteString("\r\n250" + sep + l)
+							}
+							if conn.PrintfLine("%s", reply.String()) != nil {
 								return
 							}
 						} else {
@@ -581,6 +591,16 @@ func TestSMTPNegotiatesLegacyAuthEqualsAdvertisements(t *testing.T) {
 			authLine: "AUTH=LOGIN PLAIN",
 			wantMech: "PLAIN",
 		},
+		{
+			name:     "mixed AUTH GSSAPI with legacy AUTH=LOGIN selects LOGIN",
+			authLine: "AUTH GSSAPI NTLM\nAUTH=LOGIN",
+			wantMech: "LOGIN",
+		},
+		{
+			name:     "mixed AUTH GSSAPI with legacy AUTH=PLAIN selects PLAIN",
+			authLine: "AUTH GSSAPI\nAUTH=PLAIN",
+			wantMech: "PLAIN",
+		},
 	}
 
 	for _, tc := range cases {
@@ -596,6 +616,47 @@ func TestSMTPNegotiatesLegacyAuthEqualsAdvertisements(t *testing.T) {
 			_, mechs, messages, _ := trace.snapshot()
 			require.Equal(t, []string{tc.wantMech, tc.wantMech}, mechs)
 			require.Len(t, messages, 1)
+		})
+	}
+}
+
+func TestSMTPTrimsHostWhitespaceAndRejectsInvalidPortAsConfiguration(t *testing.T) {
+	t.Parallel()
+
+	t.Run("trimmed SMTP host connects and delivers", func(t *testing.T) {
+		cfg, trace := strictSMTPReceiver(t, "STARTTLS", "AUTH PLAIN", 0)
+		cfg.SMTPHost = "  " + cfg.SMTPHost + " \t"
+		manager := NewEnhancedEmailManager(cfg)
+		manager.localHostname = func() (string, error) { return "pulse", nil }
+
+		require.NoError(t, manager.TestConnection())
+		require.NoError(t, manager.SendEmailWithRetry("Trimmed host test", "<p>ok</p>", "ok"))
+		_, _, messages, _ := trace.snapshot()
+		require.Len(t, messages, 1)
+	})
+
+	for _, port := range []int{0, -1, 65536} {
+		t.Run("invalid port "+strconv.Itoa(port)+" fails fast as configuration", func(t *testing.T) {
+			cfg := EmailProviderConfig{
+				EmailConfig: EmailConfig{
+					Enabled:  true,
+					SMTPHost: "127.0.0.1",
+					SMTPPort: port,
+					From:     "pulse@example.test",
+					To:       []string{"ops@example.test"},
+				},
+				MaxRetries: 3,
+				RetryDelay: 10,
+			}
+			manager := NewEnhancedEmailManager(cfg)
+			err := manager.TestConnection()
+			require.Error(t, err)
+			require.Equal(t, NotificationFailureConfiguration, ClassifyNotificationFailureError(err))
+
+			err = manager.SendEmailWithRetry("Invalid port", "<p>ok</p>", "ok")
+			require.Error(t, err)
+			require.Equal(t, NotificationFailureConfiguration, ClassifyNotificationFailureError(err))
+			require.Contains(t, err.Error(), "1 attempt")
 		})
 	}
 }

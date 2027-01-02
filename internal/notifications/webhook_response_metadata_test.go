@@ -74,6 +74,12 @@ func TestWebhookShortResponseNeedsACompleteServiceReceipt(t *testing.T) {
 		{"empty ID", "ntfy", `{"event":"message","id":" "}`},
 		{"echo", "slack", `{"text":"ok"}`},
 		{"prefix", "slack", "ok but failed"},
+		{"mattermost echo", "mattermost", `{"text":"ok"}`},
+		{"mattermost prefix", "mattermost", "ok but failed"},
+		{"pagerduty error", "pagerduty", `{"status":"error","message":"bad","dedup_key":"k1"}`},
+		{"pagerduty missing dedup", "pagerduty", `{"status":"success","message":"Event processed"}`},
+		{"pagerduty with errors", "pagerduty", `{"status":"success","dedup_key":"k1","errors":["bad"]}`},
+		{"pagerduty duplicate", "pagerduty", `{"status":"error","status":"success","dedup_key":"k1"}`},
 		{"no body", "discord", ""},
 		{"no contract", "generic", "ok"},
 		{"other API", "apprise", `{"success":true}`},
@@ -194,6 +200,33 @@ func TestWebhookReceiptKeepsStatusAndReadMetadata(t *testing.T) {
 				if delay, ok := RetryAfterFromError(err); !ok || delay.Seconds() != 27 {
 					t.Fatalf("lost retry hint: %v", delay)
 				}
+			}
+		})
+	}
+}
+
+func TestWebhookShortResponseConfirmsMattermostAndPagerDuty(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, service, body string
+		status              int
+		wantConfirmed       bool
+	}{
+		{"mattermost ok 200", "mattermost", "ok", http.StatusOK, true},
+		{"mattermost 202 rejected", "mattermost", "ok", http.StatusAccepted, false},
+		{"pagerduty accepted 202", "pagerduty", `{"status":"success","message":"Event processed","dedup_key":"alert-1"}`, http.StatusAccepted, true},
+		{"pagerduty 200 rejected", "pagerduty", `{"status":"success","message":"Event processed","dedup_key":"alert-1"}`, http.StatusOK, false},
+		{"pagerduty truncated 202", "pagerduty", `{"status":"success","dedup_key":"alert-1"`, http.StatusAccepted, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &trackedWebhookResponse{reader: strings.NewReader(tc.body), cause: io.ErrUnexpectedEOF}
+			result, err := readWebhookResponse(&http.Response{
+				StatusCode:    tc.status,
+				ContentLength: int64(len(tc.body) + 8),
+				Body:          body,
+			}, tc.service)
+			if (err == nil) != tc.wantConfirmed || !result.responseIncomplete {
+				t.Fatalf("got err=%v incomplete=%t, want confirmed=%t", err, result.responseIncomplete, tc.wantConfirmed)
 			}
 		})
 	}

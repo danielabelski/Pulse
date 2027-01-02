@@ -270,18 +270,10 @@ func alertThreadMessageID(alertID string, startTime time.Time) string {
 	return fmt.Sprintf("<pulse-alert-%s@pulse-monitoring>", hex.EncodeToString(sum[:12]))
 }
 
-func writeEmailThreadingHeaders(message *bytes.Buffer, threadID string) error {
-	threadID = sanitizeEmailHeaderValue(threadID)
-	if threadID == "" {
-		return nil
+func writeEmailThreadingHeaders(message *bytes.Buffer, threadID string) {
+	if threadID = sanitizeEmailHeaderValue(threadID); threadID != "" {
+		fmt.Fprintf(message, "In-Reply-To: %s\r\nReferences: %s\r\n", threadID, threadID)
 	}
-	if _, err := fmt.Fprintf(message, "In-Reply-To: %s\r\n", threadID); err != nil {
-		return fmt.Errorf("write in-reply-to header: %w", err)
-	}
-	if _, err := fmt.Fprintf(message, "References: %s\r\n", threadID); err != nil {
-		return fmt.Errorf("write references header: %w", err)
-	}
-	return nil
 }
 
 const fallbackSMTPDomain = "pulse.local"
@@ -318,15 +310,7 @@ func validSMTPDomain(candidate string) (string, bool) {
 	}
 	// Require at least one letter in the top-level label so bare IPv4 quads
 	// (like 127.0.0.1) are not emitted as domain names.
-	tld := labels[len(labels)-1]
-	hasLetter := false
-	for i := 0; i < len(tld); i++ {
-		if tld[i] >= 'a' && tld[i] <= 'z' {
-			hasLetter = true
-			break
-		}
-	}
-	if !hasLetter {
+	if !strings.ContainsAny(labels[len(labels)-1], "abcdefghijklmnopqrstuvwxyz") {
 		return "", false
 	}
 	return domain, true
@@ -398,40 +382,15 @@ func (id emailMessageIdentity) messageID(from *mail.Address, now time.Time) stri
 	return fmt.Sprintf("<%d.%s@%s>", now.UnixNano(), token, domain)
 }
 
-func writeEmailMessageHeaders(message *bytes.Buffer, addresses resolvedEmailAddresses, subject, contentType string, id emailMessageIdentity, now time.Time) error {
-	if _, err := fmt.Fprintf(message, "From: %s\r\n", addresses.from.String()); err != nil {
-		return fmt.Errorf("write from header: %w", err)
-	}
-	if _, err := fmt.Fprintf(message, "To: %s\r\n", formatHeaderAddresses(addresses.to)); err != nil {
-		return fmt.Errorf("write to header: %w", err)
-	}
+func writeEmailMessageHeaders(message *bytes.Buffer, addresses resolvedEmailAddresses, subject, contentType string, id emailMessageIdentity, now time.Time) {
+	fmt.Fprintf(message, "From: %s\r\nTo: %s\r\n", addresses.from.String(), formatHeaderAddresses(addresses.to))
 	if addresses.replyTo != nil {
-		if _, err := fmt.Fprintf(message, "Reply-To: %s\r\n", addresses.replyTo.String()); err != nil {
-			return fmt.Errorf("write reply-to header: %w", err)
-		}
+		fmt.Fprintf(message, "Reply-To: %s\r\n", addresses.replyTo.String())
 	}
-	if _, err := fmt.Fprintf(message, "Subject: %s\r\n", emailSubjectHeader(subject)); err != nil {
-		return fmt.Errorf("write subject header: %w", err)
-	}
-	if _, err := fmt.Fprintf(message, "Date: %s\r\n", now.Format(time.RFC1123Z)); err != nil {
-		return fmt.Errorf("write date header: %w", err)
-	}
-	if _, err := fmt.Fprintf(message, "Message-ID: %s\r\n", id.messageID(addresses.from, now)); err != nil {
-		return fmt.Errorf("write message-id header: %w", err)
-	}
-	if err := writeEmailThreadingHeaders(message, id.threadID); err != nil {
-		return err
-	}
-	if _, err := message.WriteString("MIME-Version: 1.0\r\n"); err != nil {
-		return fmt.Errorf("write mime-version header: %w", err)
-	}
-	if _, err := fmt.Fprintf(message, "Content-Type: %s\r\n", contentType); err != nil {
-		return fmt.Errorf("write content-type header: %w", err)
-	}
-	if _, err := message.WriteString("X-Mailer: Pulse Monitoring System\r\n\r\n"); err != nil {
-		return fmt.Errorf("write x-mailer header: %w", err)
-	}
-	return nil
+	fmt.Fprintf(message, "Subject: %s\r\nDate: %s\r\nMessage-ID: %s\r\n",
+		emailSubjectHeader(subject), now.Format(time.RFC1123Z), id.messageID(addresses.from, now))
+	writeEmailThreadingHeaders(message, id.threadID)
+	fmt.Fprintf(message, "MIME-Version: 1.0\r\nContent-Type: %s\r\nX-Mailer: Pulse Monitoring System\r\n\r\n", contentType)
 }
 
 func buildAlternativeBody(textBody, htmlBody string) (string, []byte, error) {
@@ -455,12 +414,8 @@ func buildMultipartEmailMessage(addresses resolvedEmailAddresses, subject, htmlB
 		return nil, err
 	}
 	var message bytes.Buffer
-	if err := writeEmailMessageHeaders(&message, addresses, subject, fmt.Sprintf("multipart/alternative; boundary=%q", boundary), id, now); err != nil {
-		return nil, err
-	}
-	if _, err := message.Write(body); err != nil {
-		return nil, fmt.Errorf("write multipart body: %w", err)
-	}
+	writeEmailMessageHeaders(&message, addresses, subject, fmt.Sprintf("multipart/alternative; boundary=%q", boundary), id, now)
+	message.Write(body)
 	return message.Bytes(), nil
 }
 
@@ -472,9 +427,7 @@ func buildMultipartEmailMessageWithAttachments(addresses resolvedEmailAddresses,
 	var message bytes.Buffer
 	var body bytes.Buffer
 	mixedWriter := multipart.NewWriter(&body)
-	if err := writeEmailMessageHeaders(&message, addresses, subject, fmt.Sprintf("multipart/mixed; boundary=%q", mixedWriter.Boundary()), id, now); err != nil {
-		return nil, err
-	}
+	writeEmailMessageHeaders(&message, addresses, subject, fmt.Sprintf("multipart/mixed; boundary=%q", mixedWriter.Boundary()), id, now)
 
 	altBoundary, altBody, err := buildAlternativeBody(textBody, htmlBody)
 	if err != nil {
@@ -597,15 +550,16 @@ func (e *EnhancedEmailManager) negotiateAuth(client *smtp.Client) (smtp.Auth, er
 	}
 	scanMechanisms(mechanismsRaw)
 
-	if !hasAuth {
-		if ok, extra := client.Extension("AUTH=PLAIN"); ok {
+	for _, legacy := range []struct {
+		ext  string
+		flag *bool
+	}{
+		{"AUTH=PLAIN", &supportsPlain},
+		{"AUTH=LOGIN", &supportsLogin},
+	} {
+		if ok, extra := client.Extension(legacy.ext); ok {
 			hasAuth = true
-			supportsPlain = true
-			scanMechanisms(extra)
-		}
-		if ok, extra := client.Extension("AUTH=LOGIN"); ok {
-			hasAuth = true
-			supportsLogin = true
+			*legacy.flag = true
 			scanMechanisms(extra)
 		}
 	}
@@ -712,6 +666,7 @@ type RateLimiter struct {
 // NewEnhancedEmailManager creates an enhanced email manager
 func NewEnhancedEmailManager(config EmailProviderConfig) *EnhancedEmailManager {
 	config.EmailConfig = copyEmailConfig(config.EmailConfig)
+	config.SMTPHost = strings.TrimSpace(config.SMTPHost)
 	if config.Provider == "" {
 		config.Provider = config.EmailConfig.Provider
 	}
@@ -747,8 +702,8 @@ func (e *EnhancedEmailManager) SendEmailWithAttachments(subject, htmlBody, textB
 // ValidateConfiguration checks delivery inputs without contacting the server or
 // sending mail. Authentication and connectivity are established by a real send.
 func (e *EnhancedEmailManager) ValidateConfiguration() error {
-	if strings.TrimSpace(e.config.SMTPHost) == "" || e.config.SMTPPort < 1 || e.config.SMTPPort > 65535 {
-		return FailfWithClass(NotificationFailureConfiguration, "configure an SMTP server and valid port in email notification settings")
+	if _, err := e.smtpServerAddress(); err != nil {
+		return err
 	}
 	username := resolveProviderUsername(e.config)
 	if (username == "") != (e.config.Password == "") || (e.config.AuthRequired && username == "") {
@@ -953,10 +908,11 @@ func (e *EnhancedEmailManager) usesImplicitTLS() bool {
 // server's own loopback, which the tenant outbound policy keeps from
 // organization administrators.
 func (e *EnhancedEmailManager) smtpServerAddress() (string, error) {
-	if strings.TrimSpace(e.config.SMTPHost) == "" {
-		return "", FailfWithClass(NotificationFailureConfiguration, "configure an SMTP server in email notification settings")
+	host := strings.TrimSpace(e.config.SMTPHost)
+	if host == "" || e.config.SMTPPort < 1 || e.config.SMTPPort > 65535 {
+		return "", FailfWithClass(NotificationFailureConfiguration, "configure an SMTP server and valid port in email notification settings")
 	}
-	return net.JoinHostPort(e.config.SMTPHost, strconv.Itoa(e.config.SMTPPort)), nil
+	return net.JoinHostPort(host, strconv.Itoa(e.config.SMTPPort)), nil
 }
 
 func (e *EnhancedEmailManager) sendViaProviderWithAddresses(msg []byte, addresses resolvedEmailAddresses) error {
@@ -1111,28 +1067,24 @@ func (e *EnhancedEmailManager) initSMTPClient(conn net.Conn, startTLS bool) (*sm
 	return client, nil
 }
 
-func (e *EnhancedEmailManager) sendTLS(addr string, msg []byte, addresses resolvedEmailAddresses) error {
-	conn, err := e.dialSMTPTransport(addr, true)
+func (e *EnhancedEmailManager) sendWithTransport(addr string, implicitTLS, startTLS bool, msg []byte, addresses resolvedEmailAddresses) error {
+	conn, err := e.dialSMTPTransport(addr, implicitTLS)
 	if err != nil {
 		return err
 	}
-	return e.sendSMTPTransaction(conn, false, msg, addresses)
+	return e.sendSMTPTransaction(conn, startTLS, msg, addresses)
+}
+
+func (e *EnhancedEmailManager) sendTLS(addr string, msg []byte, addresses resolvedEmailAddresses) error {
+	return e.sendWithTransport(addr, true, false, msg, addresses)
 }
 
 func (e *EnhancedEmailManager) sendStartTLS(addr string, msg []byte, addresses resolvedEmailAddresses) error {
-	conn, err := e.dialSMTPTransport(addr, false)
-	if err != nil {
-		return err
-	}
-	return e.sendSMTPTransaction(conn, true, msg, addresses)
+	return e.sendWithTransport(addr, false, true, msg, addresses)
 }
 
 func (e *EnhancedEmailManager) sendPlain(addr string, msg []byte, addresses resolvedEmailAddresses) error {
-	conn, err := e.dialSMTPTransport(addr, false)
-	if err != nil {
-		return err
-	}
-	return e.sendSMTPTransaction(conn, false, msg, addresses)
+	return e.sendWithTransport(addr, false, false, msg, addresses)
 }
 
 // sendSMTPTransaction owns conn. On all three transports the final DATA
