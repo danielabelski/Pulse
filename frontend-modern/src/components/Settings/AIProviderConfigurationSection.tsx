@@ -9,6 +9,12 @@ import { controlClass } from '@/components/shared/Form';
 import { getAIProviderHealthPresentation } from '@/utils/aiProviderHealthPresentation';
 import { getAIProviderDisplayName } from '@/utils/aiProviderPresentation';
 import { getAIProviderTestResultTextClass } from '@/utils/aiSettingsPresentation';
+import {
+  getAIProviderApiKeyEntry,
+  getAIProviderApiKeyIssue,
+  getAIProviderUrlIssue,
+  type AIProviderFieldIssue,
+} from '@/components/Settings/aiProviderValidation';
 import type { AIProvider, AISettings as AISettingsType } from '@/types/ai';
 import {
   AI_PROVIDER_CONFIGS,
@@ -58,6 +64,48 @@ export const AIProviderConfigurationSection: Component<AIProviderConfigurationSe
       : AI_PROVIDER_CONFIGS.filter((config) => config.provider !== 'chatgpt');
 
   const isConfigured = (provider: AIProvider) => isAIProviderConfigured(provider, props.settings());
+
+  const getMainFieldIssue = (
+    provider: AIProvider,
+    inputType: 'password' | 'url' | 'toggle' | 'sign-in',
+    inputField: keyof AIProviderCredentialsFormState,
+  ) =>
+    inputType === 'password'
+      ? getAIProviderApiKeyIssue(provider, String(props.form[inputField]), {
+          allowForeignKeyPrefix: provider === 'openai' && Boolean(props.form.openaiBaseUrl.trim()),
+          switchActionPrefix: 'Move to',
+        })
+      : inputType === 'url'
+        ? getAIProviderUrlIssue('ollama', String(props.form[inputField]))
+        : null;
+
+  const getExtraFieldIssue = (
+    provider: AIProvider,
+    extraField: { inputField: keyof AIProviderCredentialsFormState; type?: string },
+  ) =>
+    extraField.type === 'url'
+      ? getAIProviderUrlIssue(
+          provider === 'zai' ? 'zai' : 'openai',
+          String(props.form[extraField.inputField]),
+        )
+      : null;
+
+  const applyFieldIssue = (
+    inputField: keyof AIProviderCredentialsFormState,
+    issue: AIProviderFieldIssue,
+  ) => {
+    if (!issue.suggestedValue) return;
+    const targetEntry = issue.targetProvider
+      ? getAIProviderApiKeyEntry(issue.targetProvider)
+      : undefined;
+    if (targetEntry) {
+      props.setForm(inputField, '');
+      props.setForm(targetEntry.field, issue.suggestedValue);
+      props.setExpandedProviders((prev) => new Set(prev).add(targetEntry.provider));
+      return;
+    }
+    props.setForm(inputField, issue.suggestedValue);
+  };
 
   const providerIssueProviders = () =>
     AI_PROVIDERS.filter((provider) => props.providerHealth[provider].status === 'error');
@@ -222,18 +270,17 @@ export const AIProviderConfigurationSection: Component<AIProviderConfigurationSe
                         <Show
                           when={config.inputType === 'toggle'}
                           fallback={
-                            <input
+                            <AIProviderValidatedInput
+                              issueId={`${config.provider}-${inputField}-issue`}
                               type={config.inputType}
                               value={String(props.form[inputField])}
-                              onInput={(event) =>
-                                props.setForm(inputField, event.currentTarget.value)
-                              }
+                              onInput={(value) => props.setForm(inputField, value)}
                               placeholder={
                                 configured() && config.configuredPlaceholder
                                   ? config.configuredPlaceholder
                                   : config.placeholder
                               }
-                              aria-label={`${getAIProviderDisplayName(config.provider)} ${
+                              ariaLabel={`${getAIProviderDisplayName(config.provider)} ${
                                 config.inputType === 'url' ? 'server URL' : 'API key'
                               }`}
                               autocomplete={
@@ -241,6 +288,12 @@ export const AIProviderConfigurationSection: Component<AIProviderConfigurationSe
                               }
                               class={controlClass()}
                               disabled={props.saving()}
+                              issue={getMainFieldIssue(
+                                config.provider,
+                                config.inputType,
+                                inputField,
+                              )}
+                              onApplyIssue={(issue) => applyFieldIssue(inputField, issue)}
                             />
                           }
                         >
@@ -273,17 +326,20 @@ export const AIProviderConfigurationSection: Component<AIProviderConfigurationSe
                               <HelpIcon contentId={extraField.helpContentId!} size="xs" />
                             </Show>
                           </span>
-                          <input
+                          <AIProviderValidatedInput
+                            issueId={`${config.provider}-${extraField.inputField}-issue`}
                             type={extraField.type || 'text'}
                             value={String(props.form[extraField.inputField])}
-                            onInput={(event) =>
-                              props.setForm(extraField.inputField, event.currentTarget.value)
-                            }
+                            onInput={(value) => props.setForm(extraField.inputField, value)}
                             placeholder={extraField.placeholder}
-                            aria-label={`${getAIProviderDisplayName(config.provider)} ${extraField.label}`}
+                            ariaLabel={`${getAIProviderDisplayName(config.provider)} ${extraField.label}`}
                             autocomplete={extraField.type === 'password' ? 'new-password' : 'off'}
                             class={controlClass()}
                             disabled={props.saving()}
+                            issue={getExtraFieldIssue(config.provider, extraField)}
+                            onApplyIssue={(issue) =>
+                              props.setForm(extraField.inputField, issue.suggestedValue!)
+                            }
                           />
                           <Show when={extraField.helperText}>
                             <p class="text-xs text-muted">{extraField.helperText}</p>
@@ -390,5 +446,73 @@ export const AIProviderConfigurationSection: Component<AIProviderConfigurationSe
     </div>
   );
 };
+
+export function AIProviderFieldFeedback(props: {
+  id: string;
+  issue: AIProviderFieldIssue | null;
+  disabled?: boolean;
+  onApplyIssue: (issue: AIProviderFieldIssue) => void;
+}) {
+  return (
+    <Show when={props.issue}>
+      {(issue) => (
+        <div
+          id={props.id}
+          role="alert"
+          class="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/30 dark:text-red-100"
+        >
+          <span class="min-w-0 flex-1 break-words">{issue().message}</span>
+          <Show when={issue().actionLabel && issue().suggestedValue}>
+            <button
+              type="button"
+              disabled={props.disabled}
+              onClick={() => props.onApplyIssue(issue())}
+              class="min-h-11 shrink-0 rounded-sm border border-current/30 bg-surface px-2.5 py-1 text-xs font-medium hover:bg-surface-hover focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0"
+            >
+              {issue().actionLabel}
+            </button>
+          </Show>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+function AIProviderValidatedInput(props: {
+  issueId: string;
+  type?: string;
+  value: string;
+  placeholder?: string;
+  ariaLabel?: string;
+  autocomplete?: string;
+  class: string;
+  disabled?: boolean;
+  issue: AIProviderFieldIssue | null;
+  onInput: (value: string) => void;
+  onApplyIssue: (issue: AIProviderFieldIssue) => void;
+}) {
+  return (
+    <div>
+      <input
+        type={props.type}
+        value={props.value}
+        onInput={(event) => props.onInput(event.currentTarget.value)}
+        placeholder={props.placeholder}
+        aria-label={props.ariaLabel}
+        aria-invalid={props.issue ? 'true' : undefined}
+        aria-describedby={props.issue ? props.issueId : undefined}
+        autocomplete={props.autocomplete}
+        class={props.class}
+        disabled={props.disabled}
+      />
+      <AIProviderFieldFeedback
+        id={props.issueId}
+        issue={props.issue}
+        disabled={props.disabled}
+        onApplyIssue={props.onApplyIssue}
+      />
+    </div>
+  );
+}
 
 export default AIProviderConfigurationSection;

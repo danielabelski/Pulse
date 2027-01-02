@@ -50,6 +50,13 @@ import {
 } from '@/utils/aiSettingsPresentation';
 import { logger } from '@/utils/logger';
 import { getServerNow } from '@/utils/relativeTimeClock';
+import {
+  AI_PROVIDER_API_KEYS,
+  getAIProviderApiKeyEntry,
+  getAIProviderApiKeyIssue,
+  getAIProviderFormValidationIssue,
+  getAIProviderUrlIssue,
+} from '@/components/Settings/aiProviderValidation';
 
 type AISettingsSaveProviderFailure = {
   provider: string;
@@ -112,6 +119,19 @@ const compactUnique = (values: Array<string | undefined>): string[] => {
   }
   return result;
 };
+
+const emptyProviderHealth = (
+  status: ProviderHealthState['status'],
+  message = '',
+): ProviderHealthState => ({
+  status,
+  message,
+  model: undefined,
+  cause: undefined,
+  summary: undefined,
+  recommendation: undefined,
+  action: undefined,
+});
 
 const getProviderTestDiagnosticMessage = (result: {
   message?: string;
@@ -445,26 +465,11 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
   );
   const autoFixLocked = createMemo(() => !hasFeature('ai_autofix'));
   const alertAnalysisLocked = createMemo(() => !hasFeature('ai_alerts'));
-  const hasConfiguredProvider = createMemo(() => {
-    const current = settings();
-    return Boolean(
-      current &&
-      (current.anthropic_configured ||
-        current.openai_configured ||
-        current.openrouter_configured ||
-        current.deepseek_configured ||
-        current.zai_configured ||
-        current.groq_configured ||
-        current.mistral_configured ||
-        current.cerebras_configured ||
-        current.together_configured ||
-        current.fireworks_configured ||
-        current.gemini_configured ||
-        current.codex_subscription_enabled ||
-        current.claude_subscription_enabled ||
-        current.ollama_configured),
-    );
-  });
+  const hasConfiguredProvider = createMemo(() =>
+    AI_PROVIDERS.some(
+      (provider) => provider !== 'chatgpt' && isAIProviderConfigured(provider, settings()),
+    ),
+  );
 
   const effectivePatrolModel = createMemo(() => (form.patrolModel || form.model).trim());
   const patrolReasoningEffortUnsaved = createMemo(
@@ -580,22 +585,9 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
     });
     markFormSaved();
 
-    const configured = new Set<AIProvider>();
-    if (data.anthropic_configured) configured.add('anthropic');
-    if (data.openai_configured) configured.add('openai');
-    if (data.openrouter_configured) configured.add('openrouter');
-    if (data.deepseek_configured) configured.add('deepseek');
-    if (data.gemini_configured) configured.add('gemini');
-    if (data.zai_configured) configured.add('zai');
-    if (data.groq_configured) configured.add('groq');
-    if (data.mistral_configured) configured.add('mistral');
-    if (data.cerebras_configured) configured.add('cerebras');
-    if (data.together_configured) configured.add('together');
-    if (data.fireworks_configured) configured.add('fireworks');
-    if (data.chatgpt_connected) configured.add('chatgpt');
-    if (data.codex_subscription_enabled) configured.add('codex-subscription');
-    if (data.claude_subscription_enabled) configured.add('claude-subscription');
-    if (data.ollama_configured) configured.add('ollama');
+    const configured = new Set<AIProvider>(
+      AI_PROVIDERS.filter((provider) => isAIProviderConfigured(provider, data)),
+    );
     // Apply the expand policy only on the first load. Guide first-time
     // setup by expanding the default provider when nothing is configured
     // yet; once at least one provider is configured, keep the list
@@ -668,6 +660,7 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
   };
 
   const openEnableSetupModal = () => {
+    setSetupOllamaUrl(settings()?.ollama_base_url || 'http://localhost:11434');
     setShowSetupModal(true);
   };
 
@@ -712,15 +705,7 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Connection test failed';
       const result: ProviderTestResult = { provider, success: false, message };
-      setProviderHealth(provider, {
-        status: 'error',
-        message,
-        model: undefined,
-        cause: undefined,
-        summary: undefined,
-        recommendation: undefined,
-        action: undefined,
-      });
+      setProviderHealth(provider, emptyProviderHealth('error', message));
       if (opts.storeManualResult) {
         setProviderTestResult(result);
       }
@@ -742,15 +727,7 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
     );
     for (const provider of AI_PROVIDERS) {
       if (!configuredProviders.includes(provider)) {
-        setProviderHealth(provider, {
-          status: 'not_configured',
-          message: '',
-          model: undefined,
-          cause: undefined,
-          summary: undefined,
-          recommendation: undefined,
-          action: undefined,
-        });
+        setProviderHealth(provider, emptyProviderHealth('not_configured'));
       }
     }
     if (configuredProviders.length === 0) {
@@ -762,15 +739,7 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
     try {
       await Promise.all(
         configuredProviders.map(async (provider) => {
-          setProviderHealth(provider, {
-            status: 'checking',
-            message: '',
-            model: undefined,
-            cause: undefined,
-            summary: undefined,
-            recommendation: undefined,
-            action: undefined,
-          });
+          setProviderHealth(provider, emptyProviderHealth('checking'));
           await checkProviderHealth(provider, { notify: false, storeManualResult: false });
         }),
       );
@@ -907,88 +876,47 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
     try {
       payload = { enabled: true };
 
-      if (setupProvider() === 'anthropic') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your Anthropic API key');
+      const provider = setupProvider();
+      const keyEntry = getAIProviderApiKeyEntry(provider);
+      if (keyEntry) {
+        const key = setupApiKey().trim();
+        if (!key) {
+          notificationStore.error(
+            `Please enter your ${getAIProviderDisplayName(provider) || provider} API key`,
+          );
           return;
         }
-        payload.anthropic_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'openai') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your OpenAI API key');
+        const keyIssue = getAIProviderApiKeyIssue(provider, setupApiKey(), {
+          allowForeignKeyPrefix:
+            provider === 'openai' && Boolean(settings()?.openai_base_url?.trim()),
+        });
+        if (keyIssue) {
+          notificationStore.error(keyIssue.message);
           return;
         }
-        payload.openai_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'openrouter') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your OpenRouter API key');
-          return;
-        }
-        payload.openrouter_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'deepseek') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your DeepSeek API key');
-          return;
-        }
-        payload.deepseek_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'zai') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your Z.ai API key');
-          return;
-        }
-        payload.zai_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'groq') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your Groq API key');
-          return;
-        }
-        payload.groq_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'mistral') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your Mistral API key');
-          return;
-        }
-        payload.mistral_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'cerebras') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your Cerebras API key');
-          return;
-        }
-        payload.cerebras_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'together') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your Together AI API key');
-          return;
-        }
-        payload.together_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'fireworks') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your Fireworks AI API key');
-          return;
-        }
-        payload.fireworks_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'gemini') {
-        if (!setupApiKey().trim()) {
-          notificationStore.error('Please enter your Google Gemini API key');
-          return;
-        }
-        payload.gemini_api_key = setupApiKey().trim();
-      } else if (setupProvider() === 'chatgpt') {
+        payload[keyEntry.payloadKey] = key;
+      } else if (provider === 'chatgpt') {
         // The sign-in itself has already connected the plan.
         if (!isAIProviderConfigured('chatgpt', settings())) {
           notificationStore.error('Please sign in with ChatGPT first');
           return;
         }
-      } else if (setupProvider() === 'codex-subscription') {
+      } else if (provider === 'codex-subscription') {
         payload.codex_subscription_enabled = true;
-      } else if (setupProvider() === 'claude-subscription') {
+      } else if (provider === 'claude-subscription') {
         payload.claude_subscription_enabled = true;
       } else {
-        if (!setupOllamaUrl().trim()) {
+        const ollamaUrl = setupOllamaUrl().trim();
+        if (!ollamaUrl) {
           notificationStore.error('Please enter your Ollama server URL');
           return;
         }
-        payload.ollama_base_url = setupOllamaUrl().trim();
+        const urlIssue = getAIProviderUrlIssue('ollama', setupOllamaUrl(), { required: true });
+        if (urlIssue) {
+          notificationStore.error(urlIssue.message);
+          return;
+        }
+        payload.ollama_base_url = ollamaUrl;
       }
 
       const updated = await AIAPI.updateSettings(payload);
@@ -1029,25 +957,25 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
       return;
     }
 
+    const providerValidationIssue = getAIProviderFormValidationIssue(form);
+    if (providerValidationIssue) {
+      setExpandedProviders((prev) => new Set(prev).add(providerValidationIssue.provider));
+      notificationStore.error(providerValidationIssue.message);
+      return;
+    }
+
     const selectedModel = form.model.trim();
     if (selectedModel && form.enabled) {
       const modelProvider = getProviderFromModelId(selectedModel);
       if (!isAIProviderConfigured(modelProvider, settings())) {
-        const isAddingCredential =
-          (modelProvider === 'anthropic' && form.anthropicApiKey.trim()) ||
-          (modelProvider === 'openai' && (form.openaiApiKey.trim() || form.openaiBaseUrl.trim())) ||
-          (modelProvider === 'openrouter' && form.openrouterApiKey.trim()) ||
-          (modelProvider === 'deepseek' && form.deepseekApiKey.trim()) ||
-          (modelProvider === 'zai' && form.zaiApiKey.trim()) ||
-          (modelProvider === 'groq' && form.groqApiKey.trim()) ||
-          (modelProvider === 'mistral' && form.mistralApiKey.trim()) ||
-          (modelProvider === 'cerebras' && form.cerebrasApiKey.trim()) ||
-          (modelProvider === 'together' && form.togetherApiKey.trim()) ||
-          (modelProvider === 'fireworks' && form.fireworksApiKey.trim()) ||
-          (modelProvider === 'gemini' && form.geminiApiKey.trim()) ||
+        const keyEntry = getAIProviderApiKeyEntry(modelProvider as AIProvider);
+        const isAddingCredential = Boolean(
+          (keyEntry && String(form[keyEntry.field]).trim()) ||
+          (modelProvider === 'openai' && form.openaiBaseUrl.trim()) ||
           (modelProvider === 'codex-subscription' && form.codexSubscriptionEnabled) ||
           (modelProvider === 'claude-subscription' && form.claudeSubscriptionEnabled) ||
-          (modelProvider === 'ollama' && form.ollamaBaseUrl.trim());
+          (modelProvider === 'ollama' && form.ollamaBaseUrl.trim()),
+        );
 
         if (!isAddingCredential) {
           notificationStore.error(
@@ -1119,38 +1047,9 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
       if (form.autoFixModel !== (settings()?.auto_fix_model || '')) {
         payload.auto_fix_model = form.autoFixModel;
       }
-      if (form.anthropicApiKey.trim()) {
-        payload.anthropic_api_key = form.anthropicApiKey.trim();
-      }
-      if (form.openaiApiKey.trim()) {
-        payload.openai_api_key = form.openaiApiKey.trim();
-      }
-      if (form.openrouterApiKey.trim()) {
-        payload.openrouter_api_key = form.openrouterApiKey.trim();
-      }
-      if (form.deepseekApiKey.trim()) {
-        payload.deepseek_api_key = form.deepseekApiKey.trim();
-      }
-      if (form.zaiApiKey.trim()) {
-        payload.zai_api_key = form.zaiApiKey.trim();
-      }
-      if (form.groqApiKey.trim()) {
-        payload.groq_api_key = form.groqApiKey.trim();
-      }
-      if (form.mistralApiKey.trim()) {
-        payload.mistral_api_key = form.mistralApiKey.trim();
-      }
-      if (form.cerebrasApiKey.trim()) {
-        payload.cerebras_api_key = form.cerebrasApiKey.trim();
-      }
-      if (form.togetherApiKey.trim()) {
-        payload.together_api_key = form.togetherApiKey.trim();
-      }
-      if (form.fireworksApiKey.trim()) {
-        payload.fireworks_api_key = form.fireworksApiKey.trim();
-      }
-      if (form.geminiApiKey.trim()) {
-        payload.gemini_api_key = form.geminiApiKey.trim();
+      for (const { field, payloadKey } of AI_PROVIDER_API_KEYS) {
+        const key = String(form[field]).trim();
+        if (key) payload[payloadKey] = key;
       }
       if (
         form.ollamaBaseUrl.trim() &&
@@ -1281,23 +1180,9 @@ export const useAISettingsState = (options: AISettingsStateOptions = {}) => {
 
   const handleClearProvider = async (provider: AIProvider) => {
     const current = settings();
-    const configuredCount = [
-      current?.anthropic_configured,
-      current?.openai_configured,
-      current?.openrouter_configured,
-      current?.deepseek_configured,
-      current?.zai_configured,
-      current?.groq_configured,
-      current?.mistral_configured,
-      current?.cerebras_configured,
-      current?.together_configured,
-      current?.fireworks_configured,
-      current?.gemini_configured,
-      current?.chatgpt_connected,
-      current?.codex_subscription_enabled,
-      current?.claude_subscription_enabled,
-      current?.ollama_configured,
-    ].filter(Boolean).length;
+    const configuredCount = AI_PROVIDERS.filter((item) =>
+      isAIProviderConfigured(item, current),
+    ).length;
     const isLastProvider = configuredCount === 1 && isAIProviderConfigured(provider, current);
     const currentModel = form.model.trim();
     const modelUsesProvider = currentModel && getProviderFromModelId(currentModel) === provider;
