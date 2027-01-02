@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "base_sha": "2cb19a80cbf5c3dfddef2e8385b09b83299c845c",
+  "verified_at": "2027-01-02T15:43:27Z",
+  "result": "passed",
+  "changed_paths": [
+    "frontend-modern/src/components/Settings/AIProviderConfigurationSection.tsx",
+    "frontend-modern/src/components/Settings/AISettingsDialogs.tsx",
+    "frontend-modern/src/components/Settings/aiProviderValidation.ts",
+    "frontend-modern/src/components/Settings/useAISettingsState.ts"
+  ],
+  "content_sha256": {
+    "frontend-modern/src/components/Settings/AIProviderConfigurationSection.tsx": "223cb2694a83acd33c745c3099a3b0f5f359eae01b60551115bb0224169930c0",
+    "frontend-modern/src/components/Settings/AISettingsDialogs.tsx": "4c09377da167830a82567aa2c599d7f28f6142da8968692470d5a81506a10cc9",
+    "frontend-modern/src/components/Settings/aiProviderValidation.ts": "1b5726804fb270be31b38ae6bbb380c546603df72bfb6a4bf458b97bb356b119",
+    "frontend-modern/src/components/Settings/useAISettingsState.ts": "93578db70140700c87195427e75808ae5bd5dfd47cd7eab1a25ba2dc4f248e70"
+  },
+  "routes": [
+    "/settings/pulse-intelligence/provider"
+  ],
+  "viewports": [
+    {
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "states": [
+    "Matched production Vite builds (base 2cb19a80cbf vs candidate) verified via pulse-worker-browser across desktop light (1440x900), phone light (390x844), and phone dark (390x844) with 0 console errors, 0 page errors, and 0 horizontal overflow; before/after PNGs visually inspected.",
+    "Provider Configuration with wrapped shell export API key under Anthropic, pasted Ollama curl /api/tags URL, and Enable Pulse Intelligence setup modal with wrapped foreign OpenRouter key under Anthropic and saved remote Ollama server URL (http://192.168.1.50:11434)."
+  ],
+  "interactions": [
+    "Entered export ANTHROPIC_API_KEY=\"sk-ant-api03-example123\"; in Anthropic API key, verified aria-invalid and inline alert, clicked Use key, and confirmed clean repair to sk-ant-api03-example123.",
+    "Expanded Ollama, entered curl http://192.168.1.50:11434/api/tags in Ollama server URL, verified inline alert, clicked Use URL, and confirmed clean repair to http://192.168.1.50:11434.",
+    "Opened Enable Pulse Intelligence setup modal, entered Authorization: Bearer sk-or-v1-example123 under Anthropic, verified inline alert and disabled Enable submit button, clicked Use key in OpenRouter, and confirmed provider switched to OpenRouter with clean key sk-or-v1-example123.",
+    "Switched to Ollama in Enable Pulse Intelligence setup modal and verified saved remote URL http://192.168.1.50:11434 was preserved instead of reset to http://localhost:11434."
+  ]
+}
