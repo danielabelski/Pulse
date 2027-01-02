@@ -1,0 +1,279 @@
+{
+  "schema_version": 1,
+  "decision": "Selected 6 captures covering v6.13.0 visible UI improvements: a Before/Now comparison of the single expandable Alerts table, the 3-step guided notification setup dialog, Proxmox Turn off guest agent readings in Collection scope, Fahrenheit alert thresholds, the Map with VM-to-storage links and docked host inspector, and a Before/Now phone comparison of Settings under Infrastructure.",
+  "captures": [
+    {
+      "id": "alerts-expandable-table",
+      "title": "Single expandable Alerts table",
+      "description": "Open alerts sit in one ruled table with Acknowledge in view and row details opening inline on click.",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "before": {
+        "route": "/alerts/overview",
+        "steps": [],
+        "ready": {
+          "kind": "role",
+          "role": "button",
+          "name": "Acknowledge",
+          "exact": true,
+          "nth": 0
+        }
+      },
+      "after": {
+        "route": "/alerts/overview",
+        "steps": [
+          {
+            "action": "wait",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "Acknowledge",
+              "exact": true,
+              "nth": 0
+            }
+          },
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "More:",
+              "exact": false,
+              "nth": 0
+            }
+          }
+        ],
+        "ready": {
+          "kind": "role",
+          "role": "button",
+          "name": "Less:",
+          "exact": false,
+          "nth": 0
+        }
+      },
+      "section": "What's improved"
+    },
+    {
+      "id": "guided-notification-setup",
+      "title": "Guided notification setup",
+      "description": "Three guided steps on Alerts walk through picking a destination, sending a test and enabling delivery.",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "before": null,
+      "after": {
+        "route": "/alerts/overview?setup=notifications",
+        "steps": [],
+        "ready": {
+          "kind": "role",
+          "role": "button",
+          "name": "Discord",
+          "exact": true,
+          "nth": 0
+        },
+        "crop": {
+          "kind": "role",
+          "role": "dialog",
+          "name": "Get told when something breaks",
+          "exact": true,
+          "nth": 0
+        }
+      },
+      "section": "Alerts and notifications"
+    },
+    {
+      "id": "proxmox-disable-guest-agent",
+      "title": "Turn off Proxmox guest agent readings",
+      "description": "Proxmox connections add Turn off guest agent readings in Collection scope to stop QEMU guest-agent probes while keeping Pulse Agent readings.",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "before": null,
+      "after": {
+        "route": "/settings/infrastructure?add=pve",
+        "steps": [
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "Manual Token Setup",
+              "exact": true,
+              "nth": 0
+            }
+          },
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "checkbox",
+              "name": "Turn off guest agent readings",
+              "exact": true,
+              "nth": 0
+            }
+          }
+        ],
+        "ready": {
+          "kind": "role",
+          "role": "checkbox",
+          "name": "Turn off guest agent readings",
+          "exact": true,
+          "nth": 0
+        },
+        "crop": {
+          "kind": "role",
+          "role": "region",
+          "name": "Collection scope",
+          "exact": true,
+          "nth": 0
+        }
+      },
+      "section": "Proxmox, PBS and backups"
+    },
+    {
+      "id": "fahrenheit-alert-thresholds",
+      "title": "Fahrenheit across thresholds and views",
+      "description": "Switching temperature units to Fahrenheit converts Machines popovers, drawers, charts, Map tiles and alert temperature thresholds consistently.",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "before": null,
+      "after": {
+        "route": "/settings/system-general",
+        "steps": [
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "Fahrenheit",
+              "exact": true,
+              "nth": 0
+            }
+          },
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "link",
+              "name": "Alerts",
+              "exact": false,
+              "nth": 0
+            }
+          },
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "Thresholds",
+              "exact": true,
+              "nth": 0
+            }
+          },
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "Virtualization Hosts",
+              "exact": false,
+              "nth": 0
+            }
+          }
+        ],
+        "ready": {
+          "kind": "text",
+          "value": "Temp °F",
+          "exact": true,
+          "nth": 0
+        },
+        "crop": {
+          "kind": "testid",
+          "value": "section-nodes",
+          "exact": true,
+          "nth": 0
+        }
+      },
+      "section": "What's improved"
+    },
+    {
+      "id": "map-host-storage-inspector",
+      "title": "Map links VMs to storage and splits host alerts",
+      "description": "Map links Proxmox VMs to their storage, keeps same-named PBS datastores separate and splits host alerts from workloads in the docked inspector.",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "before": null,
+      "after": {
+        "route": "/map",
+        "steps": [
+          {
+            "action": "wait",
+            "locator": {
+              "kind": "testid",
+              "value": "infrastructure-map-viewport",
+              "exact": true,
+              "nth": 0
+            }
+          },
+          {
+            "action": "click",
+            "locator": {
+              "kind": "role",
+              "role": "button",
+              "name": "Inspect",
+              "exact": false,
+              "nth": 0
+            }
+          }
+        ],
+        "ready": {
+          "kind": "testid",
+          "value": "infrastructure-map-drawer",
+          "exact": true,
+          "nth": 0
+        }
+      },
+      "section": "Monitoring and service health"
+    },
+    {
+      "id": "infrastructure-settings-phone",
+      "title": "Cleaner Infrastructure settings on phones",
+      "description": "Settings under Infrastructure stacks cleanly on small screens with clear status grouping and larger tap targets.",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "before": {
+        "route": "/settings/infrastructure",
+        "steps": [],
+        "ready": {
+          "kind": "role",
+          "role": "button",
+          "name": "Add Proxmox VE",
+          "exact": true,
+          "nth": 0
+        }
+      },
+      "after": {
+        "route": "/settings/infrastructure",
+        "steps": [],
+        "ready": {
+          "kind": "role",
+          "role": "button",
+          "name": "Add Proxmox VE",
+          "exact": true,
+          "nth": 0
+        }
+      },
+      "section": "What's improved"
+    }
+  ]
+}
