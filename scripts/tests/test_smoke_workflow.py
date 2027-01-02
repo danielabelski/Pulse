@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 import yaml
@@ -133,6 +134,31 @@ class SmokeWorkflowTest(unittest.TestCase):
         })
         seed = steps["Seed Go build cache with stdlib objects"]
         self.assertIn('cp -rn "$stdlib_cache"/. "$go_cache"/', seed["run"])
+
+    def test_seeded_caches_are_not_trimmed_while_suites_share_them(self):
+        seed = next(step for step in self.jobs["script-smoke"]["steps"]
+                    if step["name"] == "Seed Go build cache with stdlib objects")
+        for seeded in (True, False):
+            with self.subTest(stdlib_cache=seeded), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                caches = [root / "go-build"] + ([root / "go-stdlib-gocache"] if seeded else [])
+                week_ago = time.time() - 7 * 24 * 3600
+                for number, cache in enumerate(caches):
+                    (cache / "00").mkdir(parents=True)
+                    for path in (cache / "trim.txt", cache / "00" / f"{number:064x}-d"):
+                        path.write_text(f"{int(week_ago)}\n")
+                        os.utime(path, (week_ago, week_ago))
+                env = {**os.environ, "RUNNER_TEMP": directory, "GOCACHE": str(root / "go-build"),
+                       "GOWORK": "off", "GOTOOLCHAIN": "local"}
+                subprocess.run(["bash", "-e", "-c", seed["run"]], env=env, check=True, timeout=30)
+                (root / "probe.go").write_text("package main\n\nfunc main() {}\n")
+                for cache in caches:
+                    # A real Go command trims on exit when trim.txt is stale.
+                    subprocess.run(["go", "vet", "probe.go"], cwd=root, check=True, timeout=120,
+                                   env={**env, "GOCACHE": str(cache), "GOFLAGS": ""})
+                for number, cache in enumerate(caches):
+                    self.assertTrue((cache / "00" / f"{number:064x}-d").exists(),
+                                    f"Go trimmed {cache.name} during the job")
 
     def test_returned_suite_observations_are_bound_and_retained_after_failure(self):
         smoke = self.jobs['script-smoke']
