@@ -655,8 +655,16 @@ func (a *Agent) updateContainerWithProgress(ctx context.Context, containerID str
 	// So does a stop the daemon may still carry out.
 	stopMayFollow := false
 	defer func() {
-		if !stopMayFollow && (result.Success || !result.RollbackAttempted || result.RolledBack) {
+		if stopMayFollow {
+			return
+		}
+		if result.Success || !result.RollbackAttempted || result.RolledBack {
 			a.removeUpdateRecord(containerID)
+			return
+		}
+		record.RollbackIncomplete = true
+		if err := a.saveUpdateRecord(record); err != nil {
+			a.logger.Warn().Err(err).Msg("Could not add the incomplete rollback to the update record")
 		}
 	}()
 
@@ -903,6 +911,9 @@ func (a *Agent) updateContainerWithProgress(ctx context.Context, containerID str
 }
 
 const (
+	// siblingInspectTimeout bounds one look at another container before an
+	// update.
+	siblingInspectTimeout           = 3 * time.Second
 	dockerUpdateMinStopGraceSeconds = 30
 	// dockerUpdateMaxStopGraceSeconds keeps a very long or unlimited stop
 	// timeout from using up the time the rest of the update needs.
@@ -1412,8 +1423,8 @@ func (a *Agent) replacementReadyForBackupCleanup(ctx context.Context, newContain
 // stopping or recreating the container in place cannot be done safely:
 // AutoRemove containers vanish on stop before backup, anonymous volumes would
 // be replaced by empty volumes, and containers sharing this container's network
-// namespace (network_mode: container:<id|name>) or linked to it (--link) would
-// be orphaned.
+// namespace (network_mode: container:<id|name>), joined to its processes or IPC,
+// or linked to it (--link) would be orphaned.
 func (a *Agent) checkDirectUpdateSafety(ctx context.Context, inspect containertypes.InspectResponse) error {
 	name := strings.TrimPrefix(strings.TrimSpace(inspect.Name), "/")
 	if name == "" {
@@ -1444,7 +1455,43 @@ func (a *Agent) checkDirectUpdateSafety(ctx context.Context, inspect containerty
 			fmt.Errorf("cannot update %s in place because other containers share its network (%s). Recreating it would disconnect them", name, strings.Join(dependents, ", ")),
 		)
 	}
+	if dependents := a.sharedProcessDependents(ctx, inspect.ID, name); len(dependents) > 0 {
+		return agentexec.NewActionPreflightError(
+			agentexec.ActionRefusalTargetPreconditionFailed,
+			fmt.Errorf("cannot update %s in place because other containers share its processes or memory (%s). They could not start again after it is replaced", name, strings.Join(dependents, ", ")),
+		)
+	}
 	return nil
+}
+
+// sharedProcessDependents returns the containers that joined this one with
+// --pid or --ipc container:<id>. Docker binds them to its ID as it does with a
+// network, but only an inspect of each container shows it. A container that
+// cannot be read is passed over, so one that hangs does not block updates.
+func (a *Agent) sharedProcessDependents(ctx context.Context, targetID, targetName string) []string {
+	listCtx, cancel := context.WithTimeout(ctx, dockerContainerListCallTimeout)
+	defer cancel()
+	list, err := a.docker.ContainerList(listCtx, dockerContainerListOptions{All: true})
+	if err != nil {
+		a.logger.Debug().Err(err).Msg("Could not list containers that may share another one's processes")
+		return nil
+	}
+	dependents := make(agentsdocker.NetworkDependents)
+	for _, sibling := range list {
+		if sibling.ID == targetID || isBackupContainer(sibling.Names) {
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(listCtx, siblingInspectTimeout)
+		inspect, err := a.docker.ContainerInspect(callCtx, sibling.ID)
+		cancel()
+		if err != nil || inspect.HostConfig == nil {
+			continue
+		}
+		name := listedContainerName(sibling.Names)
+		dependents.Add(sibling.ID, name, string(inspect.HostConfig.PidMode))
+		dependents.Add(sibling.ID, name, string(inspect.HostConfig.IpcMode))
+	}
+	return dependents.For(targetID, targetName)
 }
 
 func anonymousVolumeDestinations(inspect containertypes.InspectResponse) []string {

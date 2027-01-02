@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -222,6 +223,7 @@ type Agent struct {
 	registryLookupCap   time.Duration                                      // test seam; per-cycle registry lookup budget (zero = dockerRegistryCheckCycleBudget)
 	registryLookupMax   time.Duration                                      // test seam; per-lookup cap (zero = dockerRegistryCheckTimeout)
 	unreadContainers    []string                                           // listed containers the latest cycle could not read
+	hungContainerReads  int                                                // container reads that ran out of time in the latest cycle
 	registryDeferred    atomic.Int64                                       // registry lookups the latest cycle deferred to the next
 	backgroundMu        sync.Mutex                                         // protects updateCheckRunning, cleanupTaskRunning
 	updateCheckRunning  bool
@@ -1883,7 +1885,9 @@ func (a *Agent) executeManualUpdateCheck(asyncCtx context.Context, target Target
 	checkCtx, cancel := context.WithTimeout(asyncCtx, manualUpdateCheckTimeout)
 	report, err := a.collectManualUpdateCheck(checkCtx)
 	checkCtxErr := checkCtx.Err()
-	cancel()
+	// The check can have started the storage scan, which runs on after the
+	// report. Ending the context now would drop its sizes for 15 minutes.
+	time.AfterFunc(dockerInventoryCallTimeout, cancel)
 
 	status := agentsdocker.CommandStatusCompleted
 	message := summarizeManualUpdateCheckWithDeferred(report, int(a.registryDeferred.Load()))
@@ -2222,6 +2226,19 @@ func newHTTPClient(insecure bool) *http.Client {
 	return client
 }
 
+// proxyFromEnvironment is a variable for tests: Go reads the environment once.
+var proxyFromEnvironment = http.ProxyFromEnvironment
+
+// controlPlaneProxy reaches Pulse the way the agent's host reports do: through
+// the operator's proxy for HTTPS, and directly for plain HTTP so that no proxy
+// sees the token.
+func controlPlaneProxy(request *http.Request) (*url.URL, error) {
+	if request == nil || request.URL == nil || strings.EqualFold(request.URL.Scheme, "http") {
+		return nil, nil
+	}
+	return proxyFromEnvironment(request)
+}
+
 func newHTTPClientWithTrust(caCertPath string, insecure bool, serverFingerprint string) (*http.Client, error) {
 	tlsConfig, err := agenttls.NewClientTLSConfig(caCertPath, insecure, serverFingerprint)
 	if err != nil {
@@ -2231,6 +2248,7 @@ func newHTTPClientWithTrust(caCertPath string, insecure bool, serverFingerprint 
 	return &http.Client{
 		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
+			Proxy:           controlPlaneProxy,
 			TLSClientConfig: tlsConfig,
 		},
 		// Disallow redirects for agent API calls. If a reverse proxy redirects

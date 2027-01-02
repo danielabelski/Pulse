@@ -5125,8 +5125,10 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 	// since boot must not enter as one interval's traffic when it returns.
 	netInRate, netOutRate := -1.0, -1.0
 	for _, nic := range host.NetworkInterfaces {
-		// A port without an address is listed as hardware, without its counters.
-		if nic.LinkUp != nil && len(nic.Addresses) == 0 && nic.RXBytes == 0 && nic.TXBytes == 0 {
+		// A port whose traffic the agent counts on its bridge or bond, such as a
+		// container's veth, is listed without counters. Zero is no reading: when
+		// the port leaves the bridge its count since boot is reported again.
+		if nic.RXBytes == 0 && nic.TXBytes == 0 && (nic.LinkUp != nil || len(nic.Addresses) > 0) {
 			continue
 		}
 		_, _, _, in, out := m.rateTracker.calculateSampledRates(fmt.Sprintf("agent-nic:%s:%s", host.ID, nic.Name), IOMetrics{
@@ -5145,25 +5147,26 @@ func (m *Monitor) applyHostReportWithStatus(report agentshost.Report, tokenRecor
 	// An md array's I/O is already counted on its members, so the total leaves
 	// out arrays built on reported disks. raid, unlike host.RAID, still holds
 	// the vendor system arrays. Totals over different disks are not comparable,
-	// so each set of left-out arrays has its own rate series.
+	// so each set of left-out arrays has its own rate series. So does each disk:
+	// one that joins the report later brings its whole count since boot.
 	arraysOnDisks := mdArraysOnReportedDisks(raid, host.DiskIO)
-	var totalDiskReadBytes, totalDiskWriteBytes uint64
+	diskReadRate, diskWriteRate := -1.0, -1.0
 	for _, d := range host.DiskIO {
 		if slices.Contains(arraysOnDisks, normalizeHostDiskDevice(d.Device)) {
 			continue
 		}
-		totalDiskReadBytes += d.ReadBytes
-		totalDiskWriteBytes += d.WriteBytes
-	}
-	diskReadRate, diskWriteRate := -1.0, -1.0
-	// A report whose disk counters could not be read says nothing about them.
-	if len(host.DiskIO) > 0 {
-		diskRateKey := fmt.Sprintf("agent-disks:%s:%s", host.ID, strings.Join(arraysOnDisks, ","))
-		diskReadRate, diskWriteRate, _, _, _ = m.rateTracker.calculateSampledRates(diskRateKey, IOMetrics{
-			DiskRead:  int64(totalDiskReadBytes),
-			DiskWrite: int64(totalDiskWriteBytes),
+		diskRateKey := fmt.Sprintf("agent-disk:%s:%s:%s", host.ID, strings.Join(arraysOnDisks, ","), d.Device)
+		read, write, _, _, _ := m.rateTracker.calculateSampledRates(diskRateKey, IOMetrics{
+			DiskRead:  int64(d.ReadBytes),
+			DiskWrite: int64(d.WriteBytes),
 			Timestamp: now,
 		}, counterSampled)
+		if read >= 0 {
+			diskReadRate = max(diskReadRate, 0) + read
+		}
+		if write >= 0 {
+			diskWriteRate = max(diskWriteRate, 0) + write
+		}
 	}
 
 	// Store computed rates on the host model so they flow through to unified resources

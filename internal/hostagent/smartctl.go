@@ -753,7 +753,15 @@ func linuxNVMeFabricsTransport(devicePath string) string {
 // basename and, for an NVMe controller, the namespace it canonicalizes to.
 func unionSMARTTargets(scanTargets []smartctlTarget, devices []string) []smartctlTarget {
 	covered := make(map[string]struct{}, len(scanTargets)*2)
+	targets := make([]smartctlTarget, 0, len(scanTargets))
 	for _, target := range scanTargets {
+		// A dual-port NVMe disk is scanned once for each of its controllers.
+		if isNVMeControllerName(filepath.Base(strings.TrimSpace(target.Path))) {
+			if _, ok := covered[canonicalBlockDeviceForScanPath(target.Path)]; ok {
+				continue
+			}
+		}
+		targets = append(targets, target)
 		if name := filepath.Base(strings.TrimSpace(target.Path)); name != "" && name != "." {
 			covered[name] = struct{}{}
 		}
@@ -762,7 +770,6 @@ func unionSMARTTargets(scanTargets []smartctlTarget, devices []string) []smartct
 		}
 	}
 
-	targets := append([]smartctlTarget(nil), scanTargets...)
 	for _, device := range devices {
 		name := filepath.Base(strings.TrimSpace(device))
 		if name == "" || name == "." {
@@ -1530,7 +1537,9 @@ func isNVMeControllerName(name string) bool {
 }
 
 // firstNVMeNamespace returns the lowest-numbered namespace block device for an
-// NVMe controller (e.g. "nvme0" -> "nvme0n1"), or "" when none is found.
+// NVMe controller (e.g. "nvme0" -> "nvme0n1"), or "" when none is found. The
+// second controller of a dual-port disk has no namespace of its own name, only a
+// path to the first one's ("nvme1" -> "nvme0c1n1" -> "nvme0n1").
 func firstNVMeNamespace(controller string) string {
 	entries, err := readDir("/sys/block")
 	if err != nil {
@@ -1538,8 +1547,13 @@ func firstNVMeNamespace(controller string) string {
 	}
 	prefix := controller + "n"
 	best := ""
+	pathOf := ""
 	for _, entry := range entries {
 		name := strings.TrimSpace(entry.Name())
+		if disk, ok := fsfilters.NVMeMultipathDisk(name); ok && strings.Contains(name, "c"+strings.TrimPrefix(prefix, "nvme")) &&
+			(pathOf == "" || disk < pathOf) {
+			pathOf = disk
+		}
 		if !strings.HasPrefix(name, prefix) {
 			continue
 		}
@@ -1558,6 +1572,9 @@ func firstNVMeNamespace(controller string) string {
 		if best == "" || number < bestNumber {
 			best = name
 		}
+	}
+	if best == "" {
+		return pathOf
 	}
 	return best
 }

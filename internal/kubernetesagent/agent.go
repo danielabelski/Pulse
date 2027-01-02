@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -116,8 +117,11 @@ type Agent struct {
 	agentVersion string
 	// podsTruncated records that the latest pod list was cut off at the limit.
 	podsTruncated bool
-	interval      time.Duration
-	pulseURL      string
+	// lastLists holds the last list read of each kind that a report can go
+	// without.
+	lastLists map[string]any
+	interval  time.Duration
+	pulseURL  string
 
 	clusterID      string
 	clusterName    string
@@ -373,6 +377,16 @@ func normalizeKubernetesTargets(cfg Config) ([]TargetConfig, error) {
 	return result, nil
 }
 
+// pulseProxy is the proxy for a request to Pulse. Plain HTTP is for a server on
+// the local network, so it goes there directly, like the host agent's reports:
+// a proxy for internet access need not reach it and would see the token.
+func pulseProxy(request *http.Request) (*url.URL, error) {
+	if strings.EqualFold(request.URL.Scheme, "http") {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(request)
+}
+
 func newKubernetesHTTPClient(target TargetConfig) (*http.Client, error) {
 	tlsConfig, err := agenttls.NewClientTLSConfig(target.CACertPath, target.InsecureSkipVerify, target.ServerFingerprint)
 	if err != nil {
@@ -380,7 +394,7 @@ func newKubernetesHTTPClient(target TargetConfig) (*http.Client, error) {
 	}
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: tlsConfig},
+		Transport: &http.Transport{Proxy: pulseProxy, TLSClientConfig: tlsConfig},
 		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
 			return fmt.Errorf("server returned redirect to %s - use the final Pulse URL explicitly", req.URL)
 		},
@@ -528,9 +542,17 @@ func (a *Agent) runOnce(ctx context.Context) {
 		return
 	}
 
+	a.fitReport(&report)
+
 	for _, target := range a.targets {
 		if err := a.sendReportToTarget(ctx, report, target); err != nil {
 			agenttarget.MarkDelivery("kubernetes", target.config.Name, kubernetesTargetRole(target.config), false)
+			if errors.Is(err, errReportTooLarge) {
+				a.logger.Error().Err(err).
+					Str("destination", target.config.Name).
+					Msg("Kubernetes report was refused as too large and is not buffered for this destination")
+				continue
+			}
 			target.buffer.Push(report)
 			a.logger.Warn().Err(err).
 				Str("destination", target.config.Name).
@@ -546,7 +568,7 @@ func (a *Agent) runOnce(ctx context.Context) {
 		a.flushTargetReports(ctx, target)
 	}
 	if len(a.targets) == 0 {
-		if err := a.sendReport(ctx, report); err != nil {
+		if err := a.sendReport(ctx, report); err != nil && !errors.Is(err, errReportTooLarge) {
 			a.reportBuffer.Push(report)
 		}
 	}
@@ -563,7 +585,10 @@ func (a *Agent) flushReports(ctx context.Context) {
 	if len(a.targets) == 0 {
 		for {
 			report, ok := a.reportBuffer.Peek()
-			if !ok || a.sendReport(ctx, report) != nil {
+			if !ok {
+				return
+			}
+			if err := a.sendReport(ctx, report); err != nil && !errors.Is(err, errReportTooLarge) {
 				return
 			}
 			a.reportBuffer.Pop()
@@ -582,6 +607,13 @@ func (a *Agent) flushTargetReports(ctx context.Context, target *reportTarget) {
 		}
 		if err := a.sendReportToTarget(ctx, report, target); err != nil {
 			agenttarget.MarkDelivery("kubernetes", target.config.Name, kubernetesTargetRole(target.config), false)
+			if errors.Is(err, errReportTooLarge) {
+				a.logger.Error().Err(err).
+					Str("destination", target.config.Name).
+					Msg("Dropped a buffered Kubernetes report that this destination refuses as too large")
+				target.buffer.Pop()
+				continue
+			}
 			a.logger.Warn().
 				Err(err).
 				Str("destination", target.config.Name).
@@ -648,103 +680,105 @@ func (a *Agent) collectReport(ctx context.Context) (agentsk8s.Report, error) {
 		return agentsk8s.Report{}, fmt.Errorf("collect deployments: %w", err)
 	}
 
-	replicaSets, err := a.collectReplicaSets(ctx)
+	replicaSets, err := readOrKeepLast(ctx, a, "replicaSets", a.collectReplicaSets)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes replicasets unavailable, continuing without replicaset inventory")
 	}
-	namespaces, err := a.collectNamespaces(ctx)
+	namespaces, err := readOrKeepLast(ctx, a, "namespaces", a.collectNamespaces)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes namespaces unavailable, continuing without namespace inventory")
 	}
-	services, err := a.collectServices(ctx)
+	services, err := readOrKeepLast(ctx, a, "services", a.collectServices)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes services unavailable, continuing without service inventory")
 	}
-	statefulSets, err := a.collectStatefulSets(ctx)
+	statefulSets, err := readOrKeepLast(ctx, a, "statefulSets", a.collectStatefulSets)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes statefulsets unavailable, continuing without statefulset inventory")
 	}
-	daemonSets, err := a.collectDaemonSets(ctx)
+	daemonSets, err := readOrKeepLast(ctx, a, "daemonSets", a.collectDaemonSets)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes daemonsets unavailable, continuing without daemonset inventory")
 	}
-	jobs, err := a.collectJobs(ctx)
+	jobs, err := readOrKeepLast(ctx, a, "jobs", a.collectJobs)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes jobs unavailable, continuing without job inventory")
 	}
-	cronJobs, err := a.collectCronJobs(ctx)
+	cronJobs, err := readOrKeepLast(ctx, a, "cronJobs", a.collectCronJobs)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes cronjobs unavailable, continuing without cronjob inventory")
 	}
-	horizontalPodAutoscalers, err := a.collectHorizontalPodAutoscalers(ctx)
+	horizontalPodAutoscalers, err := readOrKeepLast(ctx, a, "horizontalPodAutoscalers", a.collectHorizontalPodAutoscalers)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes horizontalpodautoscalers unavailable, continuing without autoscaling inventory")
 	}
-	ingresses, err := a.collectIngresses(ctx)
+	ingresses, err := readOrKeepLast(ctx, a, "ingresses", a.collectIngresses)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes ingresses unavailable, continuing without ingress inventory")
 	}
-	endpointSlices, err := a.collectEndpointSlices(ctx)
+	endpointSlices, err := readOrKeepLast(ctx, a, "endpointSlices", a.collectEndpointSlices)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes endpointslices unavailable, continuing without endpointslice inventory")
 	}
-	networkPolicies, err := a.collectNetworkPolicies(ctx)
+	networkPolicies, err := readOrKeepLast(ctx, a, "networkPolicies", a.collectNetworkPolicies)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes network policies unavailable, continuing without network policy inventory")
 	}
-	podDisruptionBudgets, err := a.collectPodDisruptionBudgets(ctx)
+	podDisruptionBudgets, err := readOrKeepLast(ctx, a, "podDisruptionBudgets", a.collectPodDisruptionBudgets)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes poddisruptionbudgets unavailable, continuing without disruption budget inventory")
 	}
-	persistentVolumes, err := a.collectPersistentVolumes(ctx)
+	persistentVolumes, err := readOrKeepLast(ctx, a, "persistentVolumes", a.collectPersistentVolumes)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes persistent volumes unavailable, continuing without persistent volume inventory")
 	}
-	storageClasses, err := a.collectStorageClasses(ctx)
+	storageClasses, err := readOrKeepLast(ctx, a, "storageClasses", a.collectStorageClasses)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes storage classes unavailable, continuing without storage class inventory")
 	}
-	persistentVolumeClaims, err := a.collectPersistentVolumeClaims(ctx, storageClasses)
+	persistentVolumeClaims, err := readOrKeepLast(ctx, a, "persistentVolumeClaims", func(ctx context.Context) ([]agentsk8s.PersistentVolumeClaim, error) {
+		return a.collectPersistentVolumeClaims(ctx, storageClasses)
+	})
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes persistent volume claims unavailable, continuing without persistent volume claim inventory")
 	}
-	configMaps, err := a.collectConfigMaps(ctx)
+	configMaps, err := readOrKeepLast(ctx, a, "configMaps", a.collectConfigMaps)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes configmaps unavailable, continuing without configmap inventory")
 	}
-	secrets, err := a.collectSecrets(ctx)
+	secrets, err := readOrKeepLast(ctx, a, "secrets", a.collectSecrets)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes secrets unavailable, continuing without secret metadata inventory")
 	}
-	serviceAccounts, err := a.collectServiceAccounts(ctx)
+	serviceAccounts, err := readOrKeepLast(ctx, a, "serviceAccounts", a.collectServiceAccounts)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes serviceaccounts unavailable, continuing without serviceaccount inventory")
 	}
-	roles, err := a.collectRoles(ctx)
+	roles, err := readOrKeepLast(ctx, a, "roles", a.collectRoles)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes roles unavailable, continuing without role inventory")
 	}
-	clusterRoles, err := a.collectClusterRoles(ctx)
+	clusterRoles, err := readOrKeepLast(ctx, a, "clusterRoles", a.collectClusterRoles)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes clusterroles unavailable, continuing without clusterrole inventory")
 	}
-	roleBindings, err := a.collectRoleBindings(ctx)
+	roleBindings, err := readOrKeepLast(ctx, a, "roleBindings", a.collectRoleBindings)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes rolebindings unavailable, continuing without rolebinding inventory")
 	}
-	clusterRoleBindings, err := a.collectClusterRoleBindings(ctx)
+	clusterRoleBindings, err := readOrKeepLast(ctx, a, "clusterRoleBindings", a.collectClusterRoleBindings)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes clusterrolebindings unavailable, continuing without clusterrolebinding inventory")
 	}
-	resourceQuotas, err := a.collectResourceQuotas(ctx)
+	resourceQuotas, err := readOrKeepLast(ctx, a, "resourceQuotas", a.collectResourceQuotas)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes resourcequotas unavailable, continuing without quota inventory")
 	}
-	limitRanges, err := a.collectLimitRanges(ctx)
+	limitRanges, err := readOrKeepLast(ctx, a, "limitRanges", a.collectLimitRanges)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes limitranges unavailable, continuing without limit range inventory")
 	}
-	events, err := a.collectEvents(ctx)
+	events, err := readOrKeepLast(ctx, a, "events", a.collectEvents)
 	if err != nil {
 		a.logger.Debug().Err(err).Str("cluster_id", a.clusterID).Msg("kubernetes events unavailable, continuing without event inventory")
 	}
@@ -807,6 +841,29 @@ func (a *Agent) collectReport(ctx context.Context) (agentsk8s.Report, error) {
 		Recovery:                 recoveryReport,
 		Timestamp:                time.Now().UTC(),
 	}, nil
+}
+
+// readOrKeepLast lists one kind of object. When the API server does not answer,
+// it returns the last list together with the error, because Pulse takes an
+// object that is missing from a report as deleted. An agent that may not read
+// the kind, or a cluster without it, has no list to keep.
+func readOrKeepLast[T any](ctx context.Context, a *Agent, kind string, collect func(context.Context) ([]T, error)) ([]T, error) {
+	items, err := collect(ctx)
+	if err == nil {
+		if a.lastLists == nil {
+			a.lastLists = make(map[string]any)
+		}
+		a.lastLists[kind] = items
+		return items, nil
+	}
+	if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsUnauthorized(err) {
+		delete(a.lastLists, kind)
+		return items, err
+	}
+	if last, ok := a.lastLists[kind].([]T); ok {
+		return last, err
+	}
+	return items, err
 }
 
 func (a *Agent) collectRecovery(ctx context.Context) (*agentsk8s.RecoveryReport, error) {
@@ -4002,6 +4059,43 @@ func conditionReason(reason, fallback string) string {
 	return fallback
 }
 
+// maxReportBytes is the decoded JSON size Pulse accepts for a Kubernetes report.
+const maxReportBytes = 10 * 1024 * 1024
+
+// errReportTooLarge marks a report that a destination refused for its size.
+// Sending the same report again gets the same answer, so it is never replayed.
+var errReportTooLarge = errors.New("report exceeds the size the destination accepts")
+
+// fitReport leaves labels out of a report that Pulse would refuse for its size.
+// They are about half of a large cluster's report, and without them the cluster
+// stays monitored. Pods and deployments keep theirs unless that is not enough.
+func (a *Agent) fitReport(report *agentsk8s.Report) {
+	for _, keep := range [][]string{{"Pods", "Deployments"}, nil} {
+		payload, err := json.Marshal(report)
+		if err != nil || len(payload) <= maxReportBytes {
+			return
+		}
+		a.logger.Warn().
+			Int("report_bytes", len(payload)).
+			Int("limit_bytes", maxReportBytes).
+			Strs("labels_kept_for", keep).
+			Msg("Kubernetes report is too large for Pulse, leaving out labels")
+		fields := reflect.ValueOf(report).Elem()
+		for i := range fields.NumField() {
+			items := fields.Field(i)
+			if items.Kind() != reflect.Slice || items.Type().Elem().Kind() != reflect.Struct ||
+				slices.Contains(keep, fields.Type().Field(i).Name) {
+				continue
+			}
+			for j := range items.Len() {
+				if labels := items.Index(j).FieldByName("Labels"); labels.IsValid() {
+					labels.SetZero()
+				}
+			}
+		}
+	}
+}
+
 func (a *Agent) sendReport(ctx context.Context, report agentsk8s.Report) (retErr error) {
 	for _, target := range a.targets {
 		if target.config.Authoritative {
@@ -4063,6 +4157,9 @@ func (a *Agent) sendReportToTarget(ctx context.Context, report agentsk8s.Report,
 			return fmt.Errorf("read error response body for status %s: %w", resp.Status, readErr)
 		}
 		msg := strings.TrimSpace(string(body))
+		if resp.StatusCode == http.StatusRequestEntityTooLarge {
+			return fmt.Errorf("%w: pulse responded with status %s for %s: %s", errReportTooLarge, resp.Status, reportURL, msg)
+		}
 		if msg != "" {
 			return fmt.Errorf("pulse responded with status %s for %s: %s", resp.Status, reportURL, msg)
 		}
