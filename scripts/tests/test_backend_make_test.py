@@ -118,12 +118,43 @@ class InventoryTest(MakeFixture):
         self.assertEqual([call["args"][0] for call in self.calls()], ["list", "test"])
 
 
+def _prewarmed_stdlib_gocache() -> Path | None:
+    candidate = os.environ.get("PULSE_GO_STDLIB_GOCACHE", "").strip()
+    if not candidate:
+        return None
+    path = Path(candidate)
+    if not path.is_dir():
+        return None
+    hex_chars = frozenset("0123456789abcdef")
+    try:
+        has_shard = any(
+            len(entry.name) == 2
+            and all(ch in hex_chars for ch in entry.name)
+            and entry.is_dir()
+            for entry in path.iterdir()
+        )
+    except OSError:
+        return None
+    return path if has_shard else None
+
+
 class RealGoTest(MakeFixture):
     def setUp(self):
         super().setUp()
         real_go = shutil.which("go")
         self.assertIsNotNone(real_go, "make test controls require the supplied Go toolchain")
         self.go_adapter(real_go=real_go)
+        # Isolate GOCACHE from the runner's shared Go build cache so concurrent
+        # smoke suites cannot race on Go's cache auto-trim while vet/build read
+        # stdlib facts. Seed from PULSE_GO_STDLIB_GOCACHE with fresh mtimes.
+        gocache = self.root / "go-build-cache"
+        prewarmed = _prewarmed_stdlib_gocache()
+        if prewarmed is not None:
+            shutil.copytree(prewarmed, gocache, copy_function=shutil.copy)
+            (gocache / "trim.txt").unlink(missing_ok=True)
+        else:
+            gocache.mkdir()
+        self.env["GOCACHE"] = str(gocache)
         # These tiny fixture packages create no goroutines or background work.
         # Keep the real -race compiler/runtime and every fresh-execution check,
         # without paying its default one-second exit sleep for each of the
@@ -179,6 +210,8 @@ func TestBuildTag(t *testing.T) { mark(t, "tagged") }
         for mode in ("", "-run=^$", "-skip=.", "-list=.", "-exec=/bin/true",
                      "-c", "-n", "-short", "-failfast", "-count=2"):
             with self.subTest(mode=mode):
+                for package in PACKAGES:
+                    (self.root / package / "executed").unlink(missing_ok=True)
                 flags = compiler_flags + (" " + mode if mode else "")
                 result = self.run_make(GOFLAGS=flags)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

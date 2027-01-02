@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/rcourtman/pulse-go-rewrite/internal/config"
+	"github.com/rcourtman/pulse-go-rewrite/pkg/proxmox"
 )
 
 func TestPVENodeFilterCRUDAndValidation(t *testing.T) {
@@ -32,6 +33,9 @@ func TestPVENodeFilterCRUDAndValidation(t *testing.T) {
 		},
 	}
 	h := newTestConfigHandlers(t, cfg)
+	h.detectPVEClusterContextFn = func(context.Context, proxmox.ClientConfig, string, []config.ClusterEndpoint) (bool, string, []config.ClusterEndpoint) {
+		return false, "", nil
+	}
 
 	// 1. GetAllNodesForAPI exposes normalized non-nil arrays.
 	nodes := h.GetAllNodesForAPI(context.Background())

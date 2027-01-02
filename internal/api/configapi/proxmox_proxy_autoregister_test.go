@@ -199,6 +199,9 @@ func TestNodeCRUDAndTestConnectionSupportProxyAgentID(t *testing.T) {
 		},
 	}
 	h := newTestConfigHandlers(t, cfg)
+	h.detectPVEClusterContextFn = func(context.Context, proxmox.ClientConfig, string, []config.ClusterEndpoint) (bool, string, []config.ClusterEndpoint) {
+		return false, "", nil
+	}
 	h.SetAgentProxyTransportFactory(func(orgID, agentID, target string) http.RoundTripper {
 		return autoRegProxyRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			return &http.Response{

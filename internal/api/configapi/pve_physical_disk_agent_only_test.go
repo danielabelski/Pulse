@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/rcourtman/pulse-go-rewrite/internal/config"
+	"github.com/rcourtman/pulse-go-rewrite/pkg/proxmox"
 )
 
 func TestPVEPhysicalDiskAgentOnlyCRUD(t *testing.T) {
@@ -27,6 +28,9 @@ func TestPVEPhysicalDiskAgentOnlyCRUD(t *testing.T) {
 		},
 	}
 	h := newTestConfigHandlers(t, cfg)
+	h.detectPVEClusterContextFn = func(context.Context, proxmox.ClientConfig, string, []config.ClusterEndpoint) (bool, string, []config.ClusterEndpoint) {
+		return false, "", nil
+	}
 
 	// Default is false.
 	nodes := h.GetAllNodesForAPI(context.Background())
