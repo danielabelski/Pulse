@@ -428,8 +428,9 @@ describe('settings architecture guardrails', () => {
       /autocomplete=\{\s*config\.inputType === 'password' \? 'new-password' : 'off'\s*\}/,
     );
     expect(aiProviderConfigurationSectionSource).toContain(
-      'aria-label={`${getAIProviderDisplayName(config.provider)} ${extraField.label}`}',
+      'ariaLabel={`${getAIProviderDisplayName(config.provider)} ${extraField.label}`}',
     );
+    expect(aiProviderConfigurationSectionSource).toContain('aria-label={props.ariaLabel}');
     expect(aiProviderConfigurationSectionSource).toContain(
       "autocomplete={extraField.type === 'password' ? 'new-password' : 'off'}",
     );
