@@ -108,7 +108,7 @@ class SliceTest(unittest.TestCase):
         self.assertEqual(runner.test_filter(names, [names[1]])[0], "-skip")
         self.assertEqual(runner.binary_test_filter(["-run", "^(TestA)$"]), ["-test.run", "^(TestA)$"])
         self.assertEqual(runner.binary_test_filter(["-skip", "^(TestA)$"]), ["-test.skip", "^(TestA)$"])
-        self.assertEqual(runner.slice_parallel_flags("scripts/installtests"), ["-test.parallel=6"])
+        self.assertEqual(runner.slice_parallel_flags("scripts/installtests"), ["-test.parallel=4"])
         self.assertEqual(runner.slice_parallel_flags("internal/monitoring"), ["-test.parallel=4"])
         self.assertEqual(runner.slice_parallel_flags("internal/notifications"), [])
         self.assertEqual(runner.slice_parallel_flags("pkg/metrics"), [])

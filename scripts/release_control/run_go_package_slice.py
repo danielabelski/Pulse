@@ -39,7 +39,7 @@ PR_WEIGHT_PREFIX = "# PR_WEIGHT "
 # (bash/curl/timer subprocesses in installtests; mock servers and timers in
 # monitoring) overlap those waits without raising the GOMAXPROCS=2 CPU bound.
 SLICE_PARALLEL = {
-    "scripts/installtests": 6,
+    "scripts/installtests": 4,
     "internal/monitoring": 4,
 }
 
