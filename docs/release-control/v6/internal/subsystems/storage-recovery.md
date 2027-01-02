@@ -67,6 +67,23 @@ always stays visible, so old storage and backup readings never pass as current.
 
 `internal/api/licensing_handlers.go` activates signed `companion_trial` grants through existing encrypted `license_v6.enc` persistence without changing backup polling, recovery storage, or recovery exports. Covered by `pkg/licensing/companion_trial_test.go` and `internal/api/license_handlers_test.go`.
 
+### Retention keeps a backup its server still lists (1 January 2027)
+
+The 90-day cleanup leaves a PVE or PBS backup file in place, whatever its age,
+while reads of its connection within the last 90 days confirm it: either a
+complete read, which also removes what it no longer lists, or a partial read
+when the point itself was written in that time. Polling writes only changed
+points, so a pruned one would otherwise stay away until a restart. Task records,
+snapshots, other providers and connections that are no longer read keep the
+plain 90-day limit. Proof: `internal/recovery/store/retention_test.go`.
+
+### Activity series cover the caller's local days (1 January 2027)
+
+Recovery series group points by the caller's local day, so the first and last
+bucket come from the requested window moved by the same offset. The stored and
+in-memory builders agree. Proof: `internal/recovery/store/store_series_test.go`
+and `internal/api/recovery_series_window_test.go`.
+
 ### Indexed recovery point history
 
 Each subject can have many retained backups and a few frequently updated
@@ -432,6 +449,17 @@ Desktop/narrow actual Backups proof includes both views and source-bound pixels.
 The default Coverage order follows the verdict above the table: unprotected,
 attention, unknown, checking, protected, then excluded. Posture meanings, policy,
 filters and counts do not change. `proxmoxBackupRecoveryModel.test.ts` pins it.
+
+### Coverage holds its order while a row is open
+
+While a workload row is open, accepted posture, backup and inventory frames
+update rows in place and keep the order the row was opened in; workloads first
+listed meanwhile follow at the end in sorted order. Choosing another sort, filter
+or search applies its full order at once. After the row closes, the next accepted
+frame sorts again. If an update moves an opened row the reader could see, such as
+when the health summary above it grows, the page scrolls by the same distance.
+Posture meanings, filters, counts and read cadence do not change.
+`ProxmoxBackupsTable.test.tsx` covers a list longer than the drawn window.
 
 ### Coverage retains owned focus when live posture sorting moves a row
 
@@ -2578,7 +2606,8 @@ The physical-disks surface consumes every page in the server-declared unified
 resource result, scopes same-named Proxmox nodes by instance, and never hides a
 disk behind a client-side page ceiling. Search includes vendor, WWN, transport,
 instance, controller, and member target. Explicit `0%` life remaining is a
-known critical value for SSD/NVMe media; absent or negative wearout remains the
+known critical value for SSD/NVMe media, and for any disk the server marks
+`wearoutSpent`; absent or negative wearout remains the
 neutral unknown state.
 The shared `internal/api/resourceapi/resources.go` registry builder may repair
 availability-check identity by replaying authoritative supplemental records.
@@ -2641,7 +2670,8 @@ metric target resolution.
 
 The Physical Disks surface reads wearout through the same evidence boundary the
 server applies. `-1` is unreported and renders as a muted placeholder, a `0`
-from an endurance-reporting device is a spent disk and renders critical, and a
+from an endurance-reporting device, or one marked `wearoutSpent`, is a spent disk
+and renders critical, and a
 `0` from a rotational or untyped disk is absence rather than a fault.
 
 An external availability probe that stops reporting contributes only
@@ -5692,6 +5722,8 @@ Server update-check freshness changes observation only. A refreshed availability
 result or an omitted publication date does not create a backup, perform rollback
 or establish recovery success. Existing update history and recovery authority
 remain independent of GET /api/updates/check.
+The reason given for a failed check describes release lookup only and says
+nothing about backup or recovery state.
 
 
 ### TrueNAS workflows hydrate only their owning inventory
@@ -8974,6 +9006,11 @@ is in `applyLicensedFeatureConfigSnapshot`
 (`pkg/server/telemetry_licensed_features.go`), pinned by
 `TestApplyLicensedFeatureConfigSnapshot_CountsScheduledReportingAndProfiles`.
 
+Agent profile writes in `internal/api/config_profiles.go` now record their author
+and refuse missing or looping parents, blank names and intervals under one second.
+Saved profiles keep their stored form and are not rewritten, so an existing
+backup restores as before.
+
 ### Single-resource report AI narration requires POST
 
 `internal/api/metrics_reporting_handlers.go` now accepts `POST` with a JSON
@@ -8986,6 +9023,11 @@ only from an AI service that is already running
 service, whose construction opens that tenant's SQLite resource export store.
 Report content, backup and recovery enrichment, and tenant storage are
 otherwise unchanged.
+
+Reports now read peaks from the minimum and maximum already stored in metric
+rollups, and closed alerts from saved alert history. Nothing new is stored: a
+missed schedule uses the existing run status fields, and backup and recovery
+enrichment is unchanged.
 
 ### Audit-read activity is a bounded, content-free local history
 

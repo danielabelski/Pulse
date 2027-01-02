@@ -54,6 +54,10 @@ func TestJSONRPCSessionSignsInAgainWhenItsLoginEnds(t *testing.T) {
 		t.Fatalf("revoked key reported as %v after %d logins", err, logins.Load())
 	}
 	revoked.Store(false)
+	// Pulse holds a refused key for a while before it offers it again.
+	client.rpcMu.Lock()
+	client.signIns.heldUntil = time.Time{}
+	client.rpcMu.Unlock()
 	if _, err := client.GetSystemInfo(context.Background()); err != nil {
 		t.Fatalf("restored key not picked up: %v", err)
 	}
@@ -71,7 +75,7 @@ func TestJSONRPCActionIsNotReplayedWhenItsLoginEnded(t *testing.T) {
 	}, nil)
 	client := protocolFixtureClient(t, fixture.server.URL, ClientConfig{APIKey: "fixture-key", Username: "fixture-user", Timeout: 5 * time.Second})
 	err := client.callRPCAction(context.Background(), "app.stop", []any{"app"}, nil)
-	if !isSessionUnauthenticated(err) || attempts.Load() != 1 {
+	if !isRPCSessionSignedOut(err) || attempts.Load() != 1 {
 		t.Fatalf("action attempts=%d err=%v", attempts.Load(), err)
 	}
 }

@@ -76,6 +76,8 @@ func (m *Monitor) pollVMsAndContainersEfficientWithConfig(ctx context.Context, i
 	if len(resources) == 0 {
 		notePVEReadFailure(ctx, "pve_guest_list", instanceName, "", pveGuestsHidden(ctx, client))
 	}
+	ignoredGuests := ignoredPVEGuests(instanceCfg, resources)
+	stagePVEGuestEffect(ctx, func() { m.setIgnoredPVEGuests(instanceName, ignoredGuests) })
 	resources = filterPVEClusterResourcesForInstance(instanceCfg, resources)
 	resources, readResources, unreadResources := m.splitUnreadPVEGuests(instanceName, resources)
 	stagePVEGuestEffect(ctx, func() { m.updatePVEBackupTemplateSubjectsFromClusterResources(instanceName, resources) })
