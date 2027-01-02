@@ -6,6 +6,11 @@ const api = vi.hoisted(() => ({
   changePatrolRounds: vi.fn(),
   getPatrolObjectives: vi.fn(),
 }));
+const attentionApi = vi.hoisted(() => ({
+  getPatrolAttention: vi.fn(),
+  getPatrolAttentionDetail: vi.fn(),
+  getPatrolAttentionSummary: vi.fn(),
+}));
 const found = vi.hoisted(() => ({ patrolFindings: [] as Record<string, string>[] }));
 const build = vi.hoisted(() => ({
   showPatrolWithoutAI: (_shown: boolean): void => undefined,
@@ -13,6 +18,7 @@ const build = vi.hoisted(() => ({
 }));
 
 vi.mock('@/api/patrol', () => api);
+vi.mock('@/api/patrolAttention', () => attentionApi);
 vi.mock('@/stores/aiIntelligence', () => ({
   aiIntelligenceStore: found,
 }));
@@ -33,7 +39,10 @@ import {
   showsPatrolFor,
   showsPatrolTab,
 } from '@/features/patrol/patrolPresence';
+import { createRoot } from 'solid-js';
 import { aiAvailabilityStore } from '../aiAvailability';
+import { eventBus } from '../events';
+import { patrolAttentionStore } from '../patrolAttention';
 import { patrolRoundsStore } from '../patrolRounds';
 import { patrolWatchStore } from '../patrolWatches';
 
@@ -276,5 +285,90 @@ describe('where Patrol shows', () => {
     await patrolWatchStore.refresh();
     expect(showsPatrolFor('nas')).toBe(true);
     expect(showsPatrolFor('plex')).toBe(false);
+  });
+
+  it('clears and refreshes active rounds and watches across org switches', async () => {
+    build.showPatrolWithoutAI(true);
+    let resolveStaleRound!: (value: PatrolRounds) => void;
+    let resolveStaleWatch!: (value: PatrolObjective[]) => void;
+    api.getPatrolRounds
+      .mockResolvedValueOnce(round('2026-12-23T10:00:00Z'))
+      .mockReturnValueOnce(new Promise<PatrolRounds>((resolve) => (resolveStaleRound = resolve)))
+      .mockResolvedValueOnce(round('2026-12-23T10:15:00Z', { resources: [] }));
+    api.getPatrolObjectives
+      .mockResolvedValueOnce([
+        { id: 'org-a', scope: { resource_ids: ['nas'] } } as unknown as PatrolObjective,
+      ])
+      .mockReturnValueOnce(
+        new Promise<PatrolObjective[]>((resolve) => (resolveStaleWatch = resolve)),
+      )
+      .mockResolvedValueOnce([
+        { id: 'org-b', scope: { resource_ids: ['db'] } } as unknown as PatrolObjective,
+      ]);
+
+    const dispose = createRoot((stop) => {
+      patrolRoundsStore.use();
+      patrolWatchStore.use();
+      return stop;
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(patrolRoundsStore.rounds()?.completed_at).toBe('2026-12-23T10:00:00Z');
+        expect(patrolWatchStore.forResource('nas')).toHaveLength(1);
+      });
+
+      const staleRound = patrolRoundsStore.refresh();
+      const staleWatch = patrolWatchStore.refresh();
+      eventBus.emit('org_switched', 'org-b');
+
+      expect(patrolRoundsStore.rounds()).toBeNull();
+      expect(patrolWatchStore.all()).toEqual([]);
+
+      await vi.waitFor(() => {
+        expect(patrolRoundsStore.rounds()?.completed_at).toBe('2026-12-23T10:15:00Z');
+        expect(patrolWatchStore.forResource('db')).toHaveLength(1);
+      });
+
+      resolveStaleRound(round('2026-12-23T09:00:00Z'));
+      resolveStaleWatch([
+        { id: 'stale', scope: { resource_ids: ['nas'] } } as unknown as PatrolObjective,
+      ]);
+      await Promise.all([staleRound, staleWatch]);
+
+      expect(patrolRoundsStore.rounds()?.completed_at).toBe('2026-12-23T10:15:00Z');
+      expect(patrolWatchStore.forResource('nas')).toEqual([]);
+      expect(patrolWatchStore.forResource('db')).toHaveLength(1);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('clears patrolAttentionStore on org switch and ignores late summary reads', async () => {
+    const summaryA = {
+      activeCount: 4,
+      openCount: 4,
+      acknowledgedCount: 0,
+      suppressedCount: 0,
+      uncertainCount: 0,
+      resolvedCount: 0,
+      calm: false,
+      coverageState: 'current' as const,
+      evaluatedAt: '2026-12-23T10:00:00Z',
+    };
+    let resolveLate!: (value: typeof summaryA) => void;
+    attentionApi.getPatrolAttentionSummary
+      .mockResolvedValueOnce(summaryA)
+      .mockReturnValueOnce(new Promise((resolve) => (resolveLate = resolve)));
+
+    await patrolAttentionStore.loadSummary();
+    expect(patrolAttentionStore.summary()?.activeCount).toBe(4);
+
+    const lateRead = patrolAttentionStore.loadSummary();
+    eventBus.emit('org_switched', 'org-b');
+    expect(patrolAttentionStore.summary()).toBeNull();
+
+    resolveLate({ ...summaryA, activeCount: 9 });
+    await lateRead;
+    expect(patrolAttentionStore.summary()).toBeNull();
   });
 });

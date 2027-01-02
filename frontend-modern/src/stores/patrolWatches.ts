@@ -1,6 +1,7 @@
 import { createMemo, createRoot, createSignal, onCleanup } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 import { getPatrolObjectives, type PatrolObjective } from '@/api/patrol';
+import { eventBus } from './events';
 import { sessionCanExecuteAI } from './sessionCapabilities';
 
 const REFRESH_MS = 30_000;
@@ -45,6 +46,18 @@ const refreshIfVisible = () => {
   if (document.visibilityState === 'visible') void refresh();
 };
 
+function clear(): void {
+  latestRequest += 1;
+  setState('objectives', []);
+  setFailed(false);
+  setLoaded(false);
+}
+
+eventBus.on('org_switched', () => {
+  clear();
+  if (users > 0) void refresh();
+});
+
 /**
  * What Patrol has been asked to look after, by resource. Everything on screen
  * that shows it shares one request, which repeats only while something does.
@@ -55,6 +68,7 @@ export const patrolWatchStore = {
   all: (): PatrolObjective[] => state.objectives,
   forResource: (resourceId: string): PatrolObjective[] => byResource().get(resourceId) ?? [],
   refresh,
+  clear,
 
   /** Keeps the store fresh until the calling component is removed. */
   use(): void {

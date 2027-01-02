@@ -8,6 +8,7 @@ import {
   type AttentionItemDetail,
   type AttentionSummary,
 } from '@/api/patrolAttention';
+import { eventBus } from './events';
 
 const [summary, setSummary] = createSignal<AttentionSummary | null>(null);
 const [items, setItems] = createSignal<AttentionItem[]>([]);
@@ -19,6 +20,7 @@ const [filter, setFilter] = createSignal<AttentionFilter>('active');
 
 let listRequest = 0;
 let detailRequest = 0;
+let summaryRequest = 0;
 
 export const patrolAttentionStore = {
   summary,
@@ -32,12 +34,16 @@ export const patrolAttentionStore = {
   setFilter,
 
   async loadSummary() {
+    const request = ++summaryRequest;
     try {
       const value = await getPatrolAttentionSummary();
+      if (request !== summaryRequest) return value;
       setSummary(value);
       return value;
     } catch (cause) {
-      setSummary(null);
+      if (request === summaryRequest) {
+        setSummary(null);
+      }
       throw cause;
     }
   },
@@ -50,10 +56,12 @@ export const patrolAttentionStore = {
     try {
       const response = await getPatrolAttention(nextFilter);
       if (request !== listRequest) return;
+      summaryRequest++;
       setItems(response.data);
       setSummary(response.summary);
     } catch (cause) {
       if (request !== listRequest) return;
+      summaryRequest++;
       setItems([]);
       setSummary(null);
       setError(cause instanceof Error ? cause.message : 'Patrol attention is unavailable.');
@@ -91,6 +99,7 @@ export const patrolAttentionStore = {
   clear() {
     listRequest++;
     detailRequest++;
+    summaryRequest++;
     setSummary(null);
     setItems([]);
     setSelectedDetail(null);
@@ -100,3 +109,7 @@ export const patrolAttentionStore = {
     setFilter('active');
   },
 };
+
+eventBus.on('org_switched', () => {
+  patrolAttentionStore.clear();
+});

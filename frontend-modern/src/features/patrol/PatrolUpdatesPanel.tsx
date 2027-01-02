@@ -26,6 +26,7 @@ import { InlineNotice } from '@/components/shared/InlineNotice';
 import { StatusDot } from '@/components/shared/StatusDot';
 import { UpgradeButtonLink } from '@/components/shared/UpgradeLink';
 import { getUpgradeActionDestination } from '@/stores/licenseCommercial';
+import { eventBus } from '@/stores/events';
 import { patrolRoundsStore } from '@/stores/patrolRounds';
 import { presentationPolicyHidesUpgradePrompts } from '@/stores/sessionPresentationPolicy';
 import { focusWhenShown } from '@/utils/focusRescue';
@@ -135,20 +136,52 @@ export const PatrolUpdatesPanel: Component = () => {
   // Without permission to read it, or on an older server, nothing is shown. A read
   // that fails otherwise is said, because this is also where changes are stopped.
   const [unread, setUnread] = createSignal(false);
-  const load = () =>
-    getPatrolUpdateSubjects()
+  let latestRequest = 0;
+  let mutationGeneration = 0;
+  let disposed = false;
+  const load = () => {
+    const request = ++latestRequest;
+    const generation = mutationGeneration;
+    return getPatrolUpdateSubjects()
       .then((view) => {
+        if (disposed || request !== latestRequest || generation !== mutationGeneration) return;
         setSubjects(view.subjects);
         setStopped(view.stopped);
         setUntilRestart(view.untilRestart);
         setUnread(false);
       })
-      .catch((cause) => setUnread(!isPatrolReadUnavailable(cause)));
+      .catch((cause) => {
+        if (disposed || request !== latestRequest || generation !== mutationGeneration) return;
+        setUnread(!isPatrolReadUnavailable(cause));
+      });
+  };
   const wantsPicker = () =>
     new URLSearchParams(location.search).get(KEEP_UPDATED_QUERY) === KEEP_UPDATED_SECURITY;
   const wantsGaps = createMemo(() => location.hash === `#${UPDATE_GAPS_ID}` && !wantsPicker());
   let pendingVisit: AbortController | undefined;
-  onCleanup(() => pendingVisit?.abort());
+  let handedOver = false;
+  const offOrg = eventBus.on('org_switched', () => {
+    latestRequest += 1;
+    mutationGeneration += 1;
+    pendingVisit?.abort();
+    handedOver = false;
+    setSubjects(null);
+    setDraft(null);
+    setProgress('');
+    setStopping('');
+    setErrors([]);
+    setStopped(false);
+    setUntilRestart(false);
+    setUnread(false);
+    void load();
+  });
+  onCleanup(() => {
+    disposed = true;
+    latestRequest += 1;
+    mutationGeneration += 1;
+    pendingVisit?.abort();
+    offOrg();
+  });
   const loadForVisit = () => {
     const reading = load();
     if (!wantsGaps() || subjects()) return;
@@ -267,7 +300,6 @@ export const PatrolUpdatesPanel: Component = () => {
   };
 
   // "Keep them updated" next to waiting security updates leads here.
-  let handedOver = false;
   createEffect(() => {
     const rounds = patrolRoundsStore.rounds();
     if (handedOver || !wantsPicker() || !subjects() || !rounds) return;
@@ -293,12 +325,16 @@ export const PatrolUpdatesPanel: Component = () => {
     });
 
   const save = async () => {
-    const { schedule, first } = draft()!;
+    const currentDraft = draft();
+    if (!currentDraft || progress()) return;
+    const { schedule, first } = currentDraft;
+    const generation = mutationGeneration;
     const todo = chosen();
     const failed: string[] = [];
     const unsaved = new Set<string>();
     setErrors([]);
     for (const [index, subject] of todo.entries()) {
+      if (disposed || generation !== mutationGeneration) return;
       setProgress(`Saving ${index + 1} of ${todo.length}`);
       try {
         await savePatrolUpdates(
@@ -311,11 +347,14 @@ export const PatrolUpdatesPanel: Component = () => {
           subject.plan?.revision ?? 0,
         );
       } catch (cause) {
+        if (disposed || generation !== mutationGeneration) return;
         failed.push(`${nameOf(subject)}: ${errorText(cause)}`);
         unsaved.add(subject.resource_id);
       }
     }
+    if (disposed || generation !== mutationGeneration) return;
     await load();
+    if (disposed || generation !== mutationGeneration) return;
     setProgress('');
     setErrors(failed);
     // What could not be saved stays chosen, so that nobody has to pick it again.
@@ -323,16 +362,20 @@ export const PatrolUpdatesPanel: Component = () => {
   };
 
   const change = async (subject: PatrolUpdateSubject, action: () => Promise<unknown>) => {
+    if (progress()) return;
+    const generation = mutationGeneration;
     setProgress('Saving');
     setErrors([]);
     try {
       await action();
+      if (disposed || generation !== mutationGeneration) return;
       setStopping('');
       await load();
     } catch (cause) {
+      if (disposed || generation !== mutationGeneration) return;
       setErrors([`${nameOf(subject)}: ${errorText(cause)}`]);
     } finally {
-      setProgress('');
+      if (!disposed && generation === mutationGeneration) setProgress('');
     }
   };
 
@@ -451,6 +494,7 @@ export const PatrolUpdatesPanel: Component = () => {
                     size="sm"
                     class={TOUCH}
                     data-turn-off
+                    disabled={Boolean(progress())}
                     aria-label={`Turn off updates for ${nameOf(props.subject)}`}
                     onClick={() => setStopping(props.subject.resource_id)}
                   >
@@ -475,6 +519,7 @@ export const PatrolUpdatesPanel: Component = () => {
                 variant="ghost"
                 size="sm"
                 class={TOUCH}
+                disabled={Boolean(progress())}
                 aria-label={`Keep updating ${nameOf(props.subject)}`}
                 onClick={(event) => {
                   const actions = event.currentTarget.parentElement;
@@ -494,17 +539,21 @@ export const PatrolUpdatesPanel: Component = () => {
   };
 
   const stopEverything = async (stop: boolean) => {
+    if (progress()) return false;
+    const generation = mutationGeneration;
     setProgress('Saving');
     setErrors([]);
     try {
       await setPatrolStopped(stop);
+      if (disposed || generation !== mutationGeneration) return false;
       await load();
-      return true;
+      return !disposed && generation === mutationGeneration;
     } catch (cause) {
+      if (disposed || generation !== mutationGeneration) return false;
       setErrors([errorText(cause)]);
       return false;
     } finally {
-      setProgress('');
+      if (!disposed && generation === mutationGeneration) setProgress('');
     }
   };
 
@@ -575,6 +624,7 @@ export const PatrolUpdatesPanel: Component = () => {
                 variant="ghost"
                 size="sm"
                 class={TOUCH}
+                disabled={Boolean(progress())}
                 aria-describedby={descriptionId}
                 onClick={() => {
                   setAsking(false);
@@ -597,17 +647,24 @@ export const PatrolUpdatesPanel: Component = () => {
     let askButton: HTMLButtonElement | undefined;
     const ready = () => (stopped() ? [] : props.subjects.filter(canUpdateNow));
     const start = async () => {
+      if (progress()) return;
+      const generation = mutationGeneration;
       setErrors([]);
       setProgress('Saving');
       const failed: string[] = [];
       for (const subject of ready()) {
+        if (disposed || generation !== mutationGeneration) return;
         try {
           await installPatrolUpdatesNow(subject.resource_id, subject.plan!.revision);
         } catch (cause) {
+          if (disposed || generation !== mutationGeneration) return;
           failed.push(`${nameOf(subject)}: ${errorText(cause)}`);
         }
       }
+      if (disposed || generation !== mutationGeneration) return;
       await load();
+      if (disposed || generation !== mutationGeneration) return;
+      setAsking(false);
       setProgress('');
       setErrors(failed);
     };
@@ -647,6 +704,7 @@ export const PatrolUpdatesPanel: Component = () => {
               variant="ghost"
               size="sm"
               class={TOUCH}
+              disabled={Boolean(progress())}
               aria-describedby={descriptionId}
               onClick={() => {
                 setAsking(false);
@@ -677,80 +735,82 @@ export const PatrolUpdatesPanel: Component = () => {
         void save();
       }}
     >
-      <Show
-        when={!props.draft.changing}
-        fallback={<p class="text-sm text-muted">For {chosen().map(nameOf).join(', ')}</p>}
-      >
-        <For each={KINDS}>
-          {([kind, label]) => {
-            const here = () => offered().filter((subject) => subject.type === kind);
-            const ids = () => here().map((subject) => subject.resource_id);
-            const everyone = () => ids().every((id) => props.draft.chosen.has(id));
-            return (
-              <Show when={here().length > 0}>
-                <fieldset>
-                  <legend class="sr-only">{label}</legend>
-                  <div class="flex items-center gap-2">
-                    <span class="text-sm font-medium text-base-content" aria-hidden="true">
-                      {label}
-                    </span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      class={TOUCH}
-                      aria-label={`${everyone() ? 'Clear' : `Choose all ${ids().length}`} ${label}`}
-                      onClick={() => choose(ids(), !everyone())}
-                    >
-                      {everyone() ? 'Clear' : `Choose all ${ids().length}`}
-                    </Button>
-                  </div>
-                  <div class="mt-1 grid gap-x-4 sm:grid-cols-2 lg:grid-cols-3">
-                    <For each={here()}>
-                      {(subject) => (
-                        <label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm sm:min-h-8">
-                          <input
-                            type="checkbox"
-                            class="h-4 w-4 shrink-0"
-                            checked={props.draft.chosen.has(subject.resource_id)}
-                            onChange={(event) =>
-                              choose([subject.resource_id], event.currentTarget.checked)
-                            }
-                          />
-                          <span class="min-w-0 wrap-anywhere text-base-content">
-                            {nameOf(subject)}
-                          </span>
-                          <Show when={subject.status.waiting > 0}>
-                            <span class="shrink-0 text-xs text-muted">
-                              {updates(subject.status.waiting)}
+      <fieldset disabled={Boolean(progress())} class="m-0 min-w-0 space-y-4 border-0 p-0">
+        <Show
+          when={!props.draft.changing}
+          fallback={<p class="text-sm text-muted">For {chosen().map(nameOf).join(', ')}</p>}
+        >
+          <For each={KINDS}>
+            {([kind, label]) => {
+              const here = () => offered().filter((subject) => subject.type === kind);
+              const ids = () => here().map((subject) => subject.resource_id);
+              const everyone = () => ids().every((id) => props.draft.chosen.has(id));
+              return (
+                <Show when={here().length > 0}>
+                  <fieldset>
+                    <legend class="sr-only">{label}</legend>
+                    <div class="flex items-center gap-2">
+                      <span class="text-sm font-medium text-base-content" aria-hidden="true">
+                        {label}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        class={TOUCH}
+                        aria-label={`${everyone() ? 'Clear' : `Choose all ${ids().length}`} ${label}`}
+                        onClick={() => choose(ids(), !everyone())}
+                      >
+                        {everyone() ? 'Clear' : `Choose all ${ids().length}`}
+                      </Button>
+                    </div>
+                    <div class="mt-1 grid gap-x-4 sm:grid-cols-2 lg:grid-cols-3">
+                      <For each={here()}>
+                        {(subject) => (
+                          <label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm sm:min-h-8">
+                            <input
+                              type="checkbox"
+                              class="h-4 w-4 shrink-0"
+                              checked={props.draft.chosen.has(subject.resource_id)}
+                              onChange={(event) =>
+                                choose([subject.resource_id], event.currentTarget.checked)
+                              }
+                            />
+                            <span class="min-w-0 wrap-anywhere text-base-content">
+                              {nameOf(subject)}
                             </span>
-                          </Show>
-                          <Show when={subject.status.kept_back}>
-                            <span class="shrink-0 text-xs text-muted">
-                              {subject.status.kept_back} kept back
-                            </span>
-                          </Show>
-                        </label>
-                      )}
-                    </For>
-                  </div>
-                </fieldset>
-              </Show>
-            );
-          }}
-        </For>
-      </Show>
-      <PatrolUpdateFields
-        schedule={props.draft.schedule}
-        guest={chosen().some((subject) => subject.status.guest)}
-        onChange={(schedule) => setDraft((current) => current && { ...current, schedule })}
-      />
-      <Show when={chosen().length > 1}>
-        <PatrolUpdateFirst
-          things={chosen().map((subject) => ({ id: subject.resource_id, name: nameOf(subject) }))}
-          first={props.draft.first}
-          onChange={(first) => setDraft((current) => current && { ...current, first })}
+                            <Show when={subject.status.waiting > 0}>
+                              <span class="shrink-0 text-xs text-muted">
+                                {updates(subject.status.waiting)}
+                              </span>
+                            </Show>
+                            <Show when={subject.status.kept_back}>
+                              <span class="shrink-0 text-xs text-muted">
+                                {subject.status.kept_back} kept back
+                              </span>
+                            </Show>
+                          </label>
+                        )}
+                      </For>
+                    </div>
+                  </fieldset>
+                </Show>
+              );
+            }}
+          </For>
+        </Show>
+        <PatrolUpdateFields
+          schedule={props.draft.schedule}
+          guest={chosen().some((subject) => subject.status.guest)}
+          onChange={(schedule) => setDraft((current) => current && { ...current, schedule })}
         />
-      </Show>
+        <Show when={chosen().length > 1}>
+          <PatrolUpdateFirst
+            things={chosen().map((subject) => ({ id: subject.resource_id, name: nameOf(subject) }))}
+            first={props.draft.first}
+            onChange={(first) => setDraft((current) => current && { ...current, first })}
+          />
+        </Show>
+      </fieldset>
       <p class="text-sm text-base-content">
         Saving lets Patrol install updates on this schedule without asking again.
         <Show when={stopped()}> Saving does not lift the stop.</Show>
@@ -848,6 +908,7 @@ export const PatrolUpdatesPanel: Component = () => {
                   variant={schedules().length > 0 ? 'secondary' : 'primary'}
                   size="sm"
                   class={`shrink-0 ${TOUCH}`}
+                  disabled={Boolean(progress())}
                   onClick={() => start()}
                 >
                   {schedules().length > 0 ? 'Keep more updated' : 'Choose what to keep updated'}
@@ -916,6 +977,7 @@ export const PatrolUpdatesPanel: Component = () => {
                               size="sm"
                               class={TOUCH}
                               id={`patrol-change-updates-${group.subjects[0].resource_id}`}
+                              disabled={Boolean(progress())}
                               aria-label={`Change ${scheduleLabel(group.schedule)}`}
                               onClick={(event) => {
                                 setErrors([]);

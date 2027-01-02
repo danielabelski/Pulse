@@ -1,10 +1,20 @@
 import { A } from '@solidjs/router';
-import { For, Show, createEffect, createMemo, createSignal, on, type Component } from 'solid-js';
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  onCleanup,
+  type Component,
+} from 'solid-js';
 import { getPatrolLog, type PatrolLogEntry } from '@/api/patrol';
 import { Button } from '@/components/shared/Button';
 import { InlineNotice } from '@/components/shared/InlineNotice';
 import { SelectablePillButton } from '@/components/shared/SelectablePillButton';
 import { StatusDot } from '@/components/shared/StatusDot';
+import { eventBus } from '@/stores/events';
 import { patrolRoundsStore } from '@/stores/patrolRounds';
 import { showRest } from '@/utils/focusRescue';
 import { formatRelativeTime } from '@/utils/format';
@@ -134,9 +144,23 @@ function usePatrolLog() {
   createEffect(
     on(
       () => patrolRoundsStore.rounds()?.completed_at,
-      () => void load(),
+      (completedAt, previousCompletedAt) => {
+        // Clearing rounds on an org switch is handled by offOrg below.
+        if (previousCompletedAt !== undefined && completedAt === undefined) return;
+        void load();
+      },
     ),
   );
+  const offOrg = eventBus.on('org_switched', () => {
+    latest += 1;
+    setEntries([]);
+    setState('reading');
+    void load();
+  });
+  onCleanup(() => {
+    latest += 1;
+    offOrg();
+  });
   return { entries, state, load };
 }
 
