@@ -429,7 +429,10 @@ func TestLoadGivesNotesSharingAnIDTheirOwn(t *testing.T) {
 	if err := store.DeleteNote("vm-100", guest.Notes[2].ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(guest.Notes) != 2 || guest.Notes[1].Title != "C" {
+	if guest, err = store.GetKnowledge("vm-100"); err != nil {
+		t.Fatal(err)
+	}
+	if len(guest.Notes) != 2 || guest.Notes[0].Title != "B" || guest.Notes[1].Title != "C" {
 		t.Fatalf("notes after deleting D = %+v, want B and C", guest.Notes)
 	}
 }
