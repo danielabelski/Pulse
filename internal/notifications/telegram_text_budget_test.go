@@ -357,3 +357,45 @@ func TestTelegramQueuePartitionFailureLeavesOriginalUnattempted(t *testing.T) {
 	require.Zero(t, pending[0].Attempts)
 	require.Nil(t, pending[0].LastAttempt)
 }
+
+func TestTelegramOversizedUnsplittableGroupFitsBeforeEscaping(t *testing.T) {
+	t.Parallel()
+	url, received := telegramSizeReceiver(t, "")
+	baseURL, _, _ := strings.Cut(url, "?")
+	m, _ := telegramSizeManager(t, t.TempDir(), baseURL+"?chat_id={{.CustomFields.chat_id}}")
+	hook := WebhookConfig{
+		ID:           "telegram-templated",
+		Name:         "Templated Telegram",
+		Service:      "telegram",
+		Enabled:      true,
+		URL:          baseURL + "?chat_id={{.CustomFields.chat_id}}",
+		CustomFields: map[string]string{"chat_id": "-1001234"},
+	}
+	batch := telegramReportedAlerts()
+	for _, alert := range batch {
+		alert.Message = "group " + alert.ID + " <&> " + strings.Repeat("🧪<&>_\n", 400)
+	}
+	originals := make([]*alerts.Alert, len(batch))
+	for i, alert := range batch {
+		originals[i] = alert.Clone()
+	}
+
+	require.NoError(t, m.sendGroupedWebhook(hook, batch))
+	for i, alert := range batch {
+		require.Equal(t, originals[i], alert)
+	}
+	require.NoError(t, m.sendResolvedWebhook(hook, batch, time.Now()))
+
+	requests := received()
+	require.Len(t, requests, 2)
+	for _, req := range requests {
+		require.Equal(t, http.StatusOK, req.status)
+		require.LessOrEqual(t, req.units, 4096)
+		require.Contains(t, req.content.text, "…")
+		require.NotContains(t, req.content.text, "\uFFFD")
+	}
+	require.Contains(t, requests[0].content.text, "Details:")
+	require.Len(t, requests[0].content.links, 1)
+	require.Contains(t, requests[1].content.text, "Resolved: 3 alerts")
+	require.Contains(t, requests[1].content.text, "Resolved At:")
+}

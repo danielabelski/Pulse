@@ -417,3 +417,121 @@ func TestEmailRefusalDisconnectAfterBodyRemainsUnconfirmed(t *testing.T) {
 	require.Len(t, accepted, 1)
 	require.Equal(t, []string{"TO:<unconfirmed@example.test>"}, <-accepted)
 }
+
+func TestDirectSplitEmailPartialRefusalDoesNotLeakAcrossBatches(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	type delivery struct {
+		recipients []string
+		body       string
+	}
+	deliveries := make(chan delivery, 4)
+	attempt := 0
+	go func() {
+		for {
+			raw, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			attempt++
+			n := attempt
+			func() {
+				defer raw.Close()
+				_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+				conn := textproto.NewConn(raw)
+				_ = conn.PrintfLine("220 localhost ESMTP")
+				var recipients []string
+				for {
+					line, readErr := conn.ReadLine()
+					if readErr != nil {
+						return
+					}
+					cmd, arg, _ := strings.Cut(line, " ")
+					switch strings.ToUpper(cmd) {
+					case "EHLO", "HELO", "MAIL":
+						_ = conn.PrintfLine("250 OK")
+					case "RCPT":
+						// Refuse second@ only on the first isolated child (attempt 2).
+						if n == 2 && strings.Contains(arg, "second@example.test") {
+							_ = conn.PrintfLine("550 5.1.1 Mailbox rejected for this message")
+							continue
+						}
+						recipients = append(recipients, arg)
+						_ = conn.PrintfLine("250 OK")
+					case "DATA":
+						_ = conn.PrintfLine("354 End data with <CR><LF>.<CR><LF>")
+						body, dataErr := conn.ReadDotBytes()
+						if dataErr != nil {
+							return
+						}
+						// Reject the initial 2-alert group so direct dispatch splits it.
+						if n == 1 {
+							_ = conn.PrintfLine("552 5.3.4 Grouped payload too large")
+							continue
+						}
+						deliveries <- delivery{recipients: append([]string(nil), recipients...), body: string(body)}
+						_ = conn.PrintfLine("250 OK")
+					case "QUIT":
+						_ = conn.PrintfLine("221 Bye")
+						return
+					default:
+						_ = conn.PrintfLine("250 OK")
+					}
+				}
+			}()
+		}
+	}()
+
+	host, portText, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portText)
+	require.NoError(t, err)
+
+	m := NewNotificationManager("")
+	t.Cleanup(m.Stop)
+	zeroDelay := 0
+	m.testEmailRetryDelay = &zeroDelay
+	cfg := EmailConfig{
+		Enabled:  true,
+		SMTPHost: host,
+		SMTPPort: port,
+		From:     "pulse@example.test",
+		To:       []string{"first@example.test", "second@example.test"},
+	}
+	require.NoError(t, m.SetEmailConfig(cfg))
+
+	now := time.Now().UTC()
+	firstAlert := &alerts.Alert{ID: "alert-a", Type: "cpu", Level: alerts.AlertLevelWarning, ResourceName: "node-a", Message: "CPU high on A", StartTime: now}
+	secondAlert := &alerts.Alert{ID: "alert-b", Type: "cpu", Level: alerts.AlertLevelWarning, ResourceName: "node-b", Message: "CPU high on B", StartTime: now}
+	job := notificationDeliveryJob{
+		Type:        "email",
+		Event:       eventAlert,
+		Alerts:      []*alerts.Alert{firstAlert, secondAlert},
+		EmailConfig: &cfg,
+	}
+
+	m.dispatchNotificationJobAsync(job, "direct split test")
+	var got []delivery
+	for range 2 {
+		select {
+		case d := <-deliveries:
+			got = append(got, d)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for both split deliveries; got %d", len(got))
+		}
+	}
+	require.Equal(t, []string{"TO:<first@example.test>"}, got[0].recipients)
+	require.Equal(t, []string{"TO:<first@example.test>", "TO:<second@example.test>"}, got[1].recipients)
+
+	destKey := notificationDeliveryDestinationKey(job)
+	require.Eventually(t, func() bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		recA, okA := m.deliveryReceipts[notificationDeliveryReceiptKey(firstAlert, destKey)]
+		recB, okB := m.deliveryReceipts[notificationDeliveryReceiptKey(secondAlert, destKey)]
+		return okA && okB && recA.recipients == emailRecipientSet("10") && recB.recipients == ""
+	}, 5*time.Second, 5*time.Millisecond)
+}
