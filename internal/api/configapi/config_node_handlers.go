@@ -75,11 +75,13 @@ func resolveNodeID(cfg *config.Config, raw string) (string, int, error) {
 		return "", 0, fmt.Errorf("invalid node id %q", raw)
 	}
 	nodeType := parts[0]
-	var index int
-	if _, err := fmt.Sscanf(parts[1], "%d", &index); err != nil {
+	// The whole suffix has to be the index. Reading only its leading digits
+	// would let a mistyped ID such as "pve-7x" change or delete pve-7.
+	index, err := strconv.ParseUint(parts[1], 10, 31)
+	if err != nil {
 		return "", 0, fmt.Errorf("invalid index in node id %q: %w", raw, err)
 	}
-	return nodeType, index, nil
+	return nodeType, int(index), nil
 }
 
 func findInstanceIndexByName(cfg *config.Config, nodeType, name string) (int, bool) {
@@ -298,6 +300,7 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.normalizeTokenAliases()
+	req.Name = strings.TrimSpace(req.Name)
 
 	log.Info().
 		Str("type", req.Type).
@@ -327,7 +330,11 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	// Validate host format (IP address or hostname with optional port)
 	host, port, err := extractHostAndPort(req.Host)
 	if err != nil {
-		http.Error(w, "Invalid host format", http.StatusBadRequest)
+		message := "Invalid host format"
+		if errors.Is(err, errInvalidNodeScheme) {
+			message = err.Error()
+		}
+		http.Error(w, message, http.StatusBadRequest)
 		return
 	}
 
@@ -382,32 +389,19 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	}
 	outboundPolicy := securityutil.ConnectionOutboundPolicyForContext(r.Context())
 
+	if err := validateNodePollingFields(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	// Check for duplicate nodes by HOST URL (not name!)
 	// Different physical hosts can share the same hostname (Issue #891).
 	// We disambiguate names later, but Host URLs must be unique.
-	switch req.Type {
-	case "pve":
-		for _, node := range h.getConfig(r.Context()).PVEInstances {
-			if node.Host == normalizedHost {
-				http.Error(w, "A node with this host URL already exists", http.StatusConflict)
-				return
-			}
-		}
-	case "pbs":
-		for _, node := range h.getConfig(r.Context()).PBSInstances {
-			if node.Host == normalizedHost {
-				http.Error(w, "A node with this host URL already exists", http.StatusConflict)
-				return
-			}
-		}
-	case "pmg":
-		for _, node := range h.getConfig(r.Context()).PMGInstances {
-			if node.Host == normalizedHost {
-				http.Error(w, "A node with this host URL already exists", http.StatusConflict)
-				return
-			}
-		}
+	if nodeHostConfigured(h.getConfig(r.Context()), req.Type, normalizedHost) {
+		http.Error(w, nodeHostConfiguredMessage, http.StatusConflict)
+		return
 	}
+	disabled := req.Enabled != nil && !*req.Enabled
 
 	// Add to appropriate list
 	if req.Type == "pve" {
@@ -605,6 +599,7 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 			ClusterEndpoints:             clusterEndpoints,
 			IncludeNodes:                 includeNodes,
 			ExcludeNodes:                 excludeNodes,
+			Disabled:                     disabled,
 		}
 		if req.PhysicalDiskPollingMinutes != nil {
 			pve.PhysicalDiskPollingMinutes = *req.PhysicalDiskPollingMinutes
@@ -755,6 +750,7 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 			VerificationExpected:         verificationExpected,
 			ExcludeDatastores:            req.ExcludeDatastores,
 			TemperatureMonitoringEnabled: req.TemperatureMonitoringEnabled,
+			Disabled:                     disabled,
 		}
 		newPBS = &pbs
 	} else if req.Type == "pmg" {
@@ -830,6 +826,7 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 			MonitorQuarantine:            monitorQuarantine,
 			MonitorDomainStats:           monitorDomainStats,
 			TemperatureMonitoringEnabled: req.TemperatureMonitoringEnabled,
+			Disabled:                     disabled,
 		}
 		newPMG = &pmgInstance
 	}
@@ -850,6 +847,20 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	// The new connection joins a copy of its list, which replaces the running
 	// one after the save, so a failed save changes nothing.
 	cfg := h.getConfig(r.Context())
+	// The same server, or another with this name, can have been added while
+	// this request contacted its own or waited for its turn.
+	if nodeHostConfigured(cfg, req.Type, normalizedHost) {
+		http.Error(w, nodeHostConfiguredMessage, http.StatusConflict)
+		return
+	}
+	switch {
+	case newPVE != nil:
+		newPVE.Name = uniqueConnectionName(newPVE.Name, normalizedHost, pveConnectionNames(cfg.PVEInstances))
+	case newPBS != nil:
+		newPBS.Name = uniqueConnectionName(newPBS.Name, normalizedHost, pbsConnectionNames(cfg.PBSInstances))
+	case newPMG != nil:
+		newPMG.Name = uniqueConnectionName(newPMG.Name, normalizedHost, pmgConnectionNames(cfg.PMGInstances))
+	}
 	pveToSave := copyPVEInstances(cfg.PVEInstances)
 	if newPVE != nil {
 		if isSetupKeyRequest(r) && pveInstanceWouldMerge(copyPVEInstances(cfg.PVEInstances), *newPVE) {
@@ -897,6 +908,7 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	h.runtimeDependencies().AuditEvent(apicontext.OrgID(r.Context()), "node_added", h.runtimeDependencies().AuthUsername(h.getConfig(r.Context()), r), h.runtimeDependencies().ClientIP(r), r.URL.Path, true,
 		fmt.Sprintf("Added %s node %q", req.Type, req.Name))
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(map[string]string{"status": "success"})
 }
@@ -970,6 +982,7 @@ func (h *ConfigHandlers) handleTestConnection(w http.ResponseWriter, r *http.Req
 		return
 	}
 	req.normalizeTokenAliases()
+	req.Name = strings.TrimSpace(req.Name)
 
 	log.Info().
 		Str("type", req.Type).
@@ -1341,6 +1354,38 @@ func (h *ConfigHandlers) handleTestConnection(w http.ResponseWriter, r *http.Req
 	}
 }
 
+const nodeHostConfiguredMessage = "A node with this host URL already exists"
+
+// nodeHostConfigured reports whether a connection of nodeType already uses host.
+func nodeHostConfigured(cfg *config.Config, nodeType, host string) bool {
+	switch nodeType {
+	case "pve":
+		return slices.ContainsFunc(cfg.PVEInstances, func(node config.PVEInstance) bool { return node.Host == host })
+	case "pbs":
+		return slices.ContainsFunc(cfg.PBSInstances, func(node config.PBSInstance) bool { return node.Host == host })
+	case "pmg":
+		return slices.ContainsFunc(cfg.PMGInstances, func(node config.PMGInstance) bool { return node.Host == host })
+	}
+	return false
+}
+
+// maxPhysicalDiskPollingMinutes is a week. A longer wait would mean the disks
+// are in effect never read again, and far longer ones overflow the timer.
+const maxPhysicalDiskPollingMinutes = 7 * 24 * 60
+
+// validateNodePollingFields rejects polling values that would be saved and
+// then not do what was asked.
+func validateNodePollingFields(req NodeConfigRequest) error {
+	if minutes := req.PhysicalDiskPollingMinutes; minutes != nil && (*minutes < 0 || *minutes > maxPhysicalDiskPollingMinutes) {
+		return fmt.Errorf("physicalDiskPollingMinutes must be between 0 and %d (0 uses the default)", maxPhysicalDiskPollingMinutes)
+	}
+	return nil
+}
+
+// errNodePasswordNeedsUser refuses a password for a connection that has no
+// saved user name, which could never sign in.
+var errNodePasswordNeedsUser = errors.New("a password also needs user")
+
 func applyPVEAuthUpdate(updated *config.PVEInstance, req NodeConfigRequest) error {
 	tokenNameProvided := req.TokenName != ""
 	tokenValueProvided := req.TokenValue != ""
@@ -1379,6 +1424,9 @@ func applyPVEAuthUpdate(updated *config.PVEInstance, req NodeConfigRequest) erro
 			updated.User = normalizePVEUser(req.User)
 		} else if updated.User != "" {
 			updated.User = normalizePVEUser(updated.User)
+		}
+		if strings.TrimSpace(updated.User) == "" {
+			return errNodePasswordNeedsUser
 		}
 		updated.Password = req.Password
 		updated.TokenName = ""
@@ -1425,6 +1473,9 @@ func applyPBSAuthUpdate(updated *config.PBSInstance, req NodeConfigRequest) erro
 		if req.User != "" {
 			updated.User = normalizePBSUser(req.User)
 		}
+		if strings.TrimSpace(updated.User) == "" {
+			return errNodePasswordNeedsUser
+		}
 		updated.Password = req.Password
 		updated.TokenName = ""
 		updated.TokenValue = ""
@@ -1467,6 +1518,9 @@ func applyPMGAuthUpdate(updated *config.PMGInstance, req NodeConfigRequest) erro
 	case req.Password != "":
 		if req.User != "" {
 			updated.User = normalizePMGUser(req.User)
+		}
+		if strings.TrimSpace(updated.User) == "" {
+			return errNodePasswordNeedsUser
 		}
 		updated.Password = req.Password
 		updated.TokenName = ""
@@ -1760,6 +1814,11 @@ func (h *ConfigHandlers) handleUpdateNode(w http.ResponseWriter, r *http.Request
 		return
 	}
 	req.normalizeTokenAliases()
+	req.Name = strings.TrimSpace(req.Name)
+	if err := validateNodePollingFields(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	ctx := r.Context()
 	persistence := h.getPersistence(ctx)
@@ -2223,6 +2282,7 @@ func (h *ConfigHandlers) handleUpdateNode(w http.ResponseWriter, r *http.Request
 	h.runtimeDependencies().AuditEvent(apicontext.OrgID(r.Context()), "node_updated", h.runtimeDependencies().AuthUsername(h.getConfig(r.Context()), r), h.runtimeDependencies().ClientIP(r), r.URL.Path, true,
 		fmt.Sprintf("Updated node %s", nodeID))
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]string{"status": "success"})
 }
@@ -2428,6 +2488,7 @@ func (h *ConfigHandlers) handleDeleteNode(w http.ResponseWriter, r *http.Request
 	h.runtimeDependencies().AuditEvent(apicontext.OrgID(r.Context()), "node_deleted", h.runtimeDependencies().AuthUsername(h.getConfig(r.Context()), r), h.runtimeDependencies().ClientIP(r), r.URL.Path, true,
 		fmt.Sprintf("Deleted %s node %s", nodeType, nodeID))
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]string{"status": "success"})
 }

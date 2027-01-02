@@ -292,22 +292,11 @@ func (h *NotificationHandlers) UpdateEmailConfig(w http.ResponseWriter, r *http.
 	log.Info().
 		Msg("Received email config update")
 
-	// Parse strict subset to check for presence of fields
-	var presenceCheck struct {
-		RateLimit       *int      `json:"rateLimit"`
-		TagFilter       *[]string `json:"tagFilter"`
-		TagMode         *string   `json:"tagFilterMode"`
-		MinimumSeverity *string   `json:"minimumSeverity"`
-		SubjectPrefix   *string   `json:"subjectPrefix"`
-		BrandName       *string   `json:"brandName"`
-		FooterNote      *string   `json:"footerNote"`
+	config, sent, err := decodeDestinationUpdate[notifications.EmailConfig](body)
+	if err == nil {
+		err = checkEmailUpdate(config)
 	}
-	if err := json.Unmarshal(body, &presenceCheck); err != nil {
-		// Non-fatal, just means we can't do presence check
-	}
-
-	var config notifications.EmailConfig
-	if err := json.Unmarshal(body, &config); err != nil {
+	if err != nil {
 		log.Error().Err(err).Msg("Failed to parse email config") // Don't log body with passwords
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -319,6 +308,8 @@ func (h *NotificationHandlers) UpdateEmailConfig(w http.ResponseWriter, r *http.
 	}
 	manager := monitor.GetNotificationManager()
 	existingConfig := manager.GetEmailConfig()
+	// Whether the password may be kept depends on the server, decided below.
+	keepUnsentSettings(&config, existingConfig, sent, "password", "outboundPolicy")
 	if keepsInstanceManagedSMTPServer(existingConfig, config) {
 		// An organization's administrator who edits recipients or wording
 		// leaves an instance-managed server as it was, as for Proxmox.
@@ -340,28 +331,6 @@ func (h *NotificationHandlers) UpdateEmailConfig(w http.ResponseWriter, r *http.
 		config.Password = existingConfig.Password
 	}
 
-	// If rateLimit was NOT provided (nil in presence check), preserve existing
-	if presenceCheck.RateLimit == nil {
-		config.RateLimit = existingConfig.RateLimit
-	}
-	if presenceCheck.TagFilter == nil {
-		config.TagFilter = existingConfig.TagFilter
-	}
-	if presenceCheck.TagMode == nil {
-		config.TagMode = existingConfig.TagMode
-	}
-	if presenceCheck.MinimumSeverity == nil {
-		config.MinimumSeverity = existingConfig.MinimumSeverity
-	}
-	if presenceCheck.SubjectPrefix == nil {
-		config.SubjectPrefix = existingConfig.SubjectPrefix
-	}
-	if presenceCheck.BrandName == nil {
-		config.BrandName = existingConfig.BrandName
-	}
-	if presenceCheck.FooterNote == nil {
-		config.FooterNote = existingConfig.FooterNote
-	}
 	branding := config.Branding()
 	config.SubjectPrefix = branding.SubjectPrefix
 	config.BrandName = branding.BrandName
@@ -501,25 +470,26 @@ func (h *NotificationHandlers) UpdateAppriseConfig(w http.ResponseWriter, r *htt
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
 
-	var config notifications.AppriseConfig
-	if err := json.Unmarshal(body, &config); err != nil {
+	config, sent, err := decodeDestinationUpdate[notifications.AppriseConfig](body)
+	if err == nil {
+		err = rejectMaskedApprise(config)
+	}
+	if err == nil {
+		err = checkAppriseUpdate(config)
+	}
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := rejectMaskedApprise(config); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	var presenceCheck struct {
-		MinimumSeverity *string `json:"minimumSeverity"`
-	}
-	_ = json.Unmarshal(body, &presenceCheck)
+
 	monitor := h.requireConfiguredMonitor(w, r)
 	if monitor == nil {
 		return
 	}
 	manager := monitor.GetNotificationManager()
 	existingConfig := manager.GetAppriseConfig()
+	// Whether the API key may be kept depends on the server, decided below.
+	keepUnsentSettings(&config, existingConfig, sent, "apiKey")
 	if h.refuseAppriseCLI(w, r, config, manager) {
 		return
 	}
@@ -533,9 +503,6 @@ func (h *NotificationHandlers) UpdateAppriseConfig(w http.ResponseWriter, r *htt
 	}
 	if keepAPIKey {
 		config.APIKey = existingConfig.APIKey
-	}
-	if presenceCheck.MinimumSeverity == nil {
-		config.MinimumSeverity = existingConfig.MinimumSeverity
 	}
 
 	diagnosticConfig := notifications.NormalizeAppriseConfig(config)
@@ -709,7 +676,10 @@ func (h *NotificationHandlers) CreateWebhook(w http.ResponseWriter, r *http.Requ
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	webhook, err = restoreMaskedWebhookSecrets(webhook, notifications.WebhookConfig{})
+	webhook, err = prepareWebhookSave(webhook, notifications.WebhookConfig{})
+	if err == nil {
+		webhook, err = restoreMaskedWebhookSecrets(webhook, notifications.WebhookConfig{})
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -859,7 +829,10 @@ func (h *NotificationHandlers) UpdateWebhook(w http.ResponseWriter, r *http.Requ
 			if routingPresence.MinimumSeverity == nil {
 				webhook.MinimumSeverity = existing.MinimumSeverity
 			}
-			webhook, err = restoreMaskedWebhookSecrets(webhook, existing)
+			webhook, err = prepareWebhookSave(webhook, existing)
+			if err == nil {
+				webhook, err = restoreMaskedWebhookSecrets(webhook, existing)
+			}
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -1336,6 +1309,8 @@ func (h *NotificationHandlers) TestWebhook(w http.ResponseWriter, r *http.Reques
 		"response": response,
 	}
 
+	// Set before any WriteHeader, which sends the headers.
+	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		summary, detail := classifyNotificationError(err)
 		failureClass := notifications.ClassifyNotificationFailureError(err)
@@ -1366,7 +1341,6 @@ func (h *NotificationHandlers) TestWebhook(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
 }
 

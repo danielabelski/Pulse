@@ -12782,6 +12782,11 @@ Agents send `cpuMilliCores` beside the rounded-down `cpuCores`. Node and pod per
 the exact figure and fall back to whole cores for older agents.
 Proof: `TestKubernetesCPUPercentUsesFractionalCores`.
 
+### State reports the running version (1 January 2027)
+
+`serverVersion` in `internal/monitoring/monitor.go` fills `stats.version` with the release `/api/version` reports,
+resolved once per process. Proof: `TestStateStatsReportTheRunningVersion`.
+
 ### Docker and Podman readings say what was read (1 January 2027)
 
 - Image checks compare the image itself. A registry's ETag that is not a digest, or an index

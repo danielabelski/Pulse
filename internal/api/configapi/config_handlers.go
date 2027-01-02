@@ -2452,13 +2452,34 @@ func validatePort(portStr string) bool {
 	return port > 0 && port <= 65535
 }
 
+var (
+	errInvalidNodeScheme = errors.New("host must start with http:// or https://, or leave the scheme out")
+	errInvalidNodePort   = errors.New("invalid port number")
+)
+
+// splitNodeHostScheme separates an optional http or https scheme, in any
+// letter case, from the rest of an address. It defaults to https. Any other
+// scheme is an error: read as part of the host, "ftp://pve" would be saved as
+// a server called "ftp".
+func splitNodeHostScheme(raw string) (scheme, rest string, err error) {
+	raw = strings.TrimSpace(raw)
+	prefix, rest, found := strings.Cut(raw, "://")
+	if !found || prefix == "" || strings.ContainsAny(prefix, "/?#") {
+		return "https", raw, nil
+	}
+	switch strings.ToLower(prefix) {
+	case "http", "https":
+		return strings.ToLower(prefix), rest, nil
+	default:
+		return "", "", errInvalidNodeScheme
+	}
+}
+
 // extractHostAndPort extracts the host and port from a URL or host:port string
 func extractHostAndPort(hostStr string) (string, string, error) {
-	// Remove protocol if present
-	if strings.HasPrefix(hostStr, "http://") {
-		hostStr = strings.TrimPrefix(hostStr, "http://")
-	} else if strings.HasPrefix(hostStr, "https://") {
-		hostStr = strings.TrimPrefix(hostStr, "https://")
+	_, hostStr, err := splitNodeHostScheme(hostStr)
+	if err != nil {
+		return "", "", err
 	}
 
 	// Remove trailing slash and path if present
@@ -2502,12 +2523,9 @@ func normalizeNodeHost(rawHost, nodeType string) (string, error) {
 		return "", fmt.Errorf("host is required")
 	}
 
-	scheme := "https"
-	if strings.HasPrefix(host, "http://") {
-		scheme = "http"
-		host = strings.TrimPrefix(host, "http://")
-	} else if strings.HasPrefix(host, "https://") {
-		host = strings.TrimPrefix(host, "https://")
+	scheme, host, err := splitNodeHostScheme(host)
+	if err != nil {
+		return "", err
 	}
 
 	// Strip any path/query fragments before parsing
@@ -2524,6 +2542,10 @@ func normalizeNodeHost(rawHost, nodeType string) (string, error) {
 	parsed, err := url.Parse(hostForParse)
 	if err != nil || parsed.Host == "" {
 		return "", fmt.Errorf("invalid host format")
+	}
+
+	if port := parsed.Port(); port != "" && !validatePort(port) {
+		return "", errInvalidNodePort
 	}
 
 	// Drop any path/query fragments to avoid persisting unsafe values

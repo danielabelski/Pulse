@@ -303,16 +303,23 @@ func (h *AlertHandlers) UpdateDeadManConfig(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, notifications.MaxDeadManPingURLLength+1024)
-	var request deadManConfigView
+	var request struct {
+		PingURL *string `json:"pingUrl"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if request.PingURL == nil {
+		// A body without the URL must not quietly switch the watchdog off.
+		http.Error(w, "pingUrl is required; send an empty string to remove the watchdog", http.StatusBadRequest)
 		return
 	}
 	// One save at a time: an unchanged save writes back the URL it reads here,
 	// which must not replace one that another save stored in between.
 	h.deadManSaveMu.Lock()
 	defer h.deadManSaveMu.Unlock()
-	pingURL := strings.TrimSpace(request.PingURL)
+	pingURL := strings.TrimSpace(*request.PingURL)
 	if pingURL == deadManRedactedPingURL {
 		pingURL = monitor.DeadManConfig().PingURL
 	}

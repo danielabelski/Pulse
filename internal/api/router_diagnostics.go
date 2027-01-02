@@ -172,12 +172,26 @@ func (r *Router) handleUpdateRelayConfig(w http.ResponseWriter, req *http.Reques
 			cfg.Enabled = *update.Enabled
 		}
 		if update.ServerURL != nil && *update.ServerURL != "" {
+			// The relay client refuses such an address too, but only in the log
+			// after this request has answered ok.
+			if *update.ServerURL != cfg.ServerURL {
+				if err := relay.ValidateServerURL(*update.ServerURL); err != nil {
+					http.Error(w, "server_url is invalid: "+err.Error(), http.StatusBadRequest)
+					return false
+				}
+			}
 			cfg.ServerURL = *update.ServerURL
 		}
 		if update.InstanceSecret != nil {
 			cfg.InstanceSecret = *update.InstanceSecret
 		}
 		if update.AlertMinimumSeverity != nil {
+			switch strings.ToLower(strings.TrimSpace(*update.AlertMinimumSeverity)) {
+			case "", relay.AlertMinimumSeverityAll, relay.AlertMinimumSeverityCritical:
+			default:
+				http.Error(w, "alert_minimum_severity must be all or critical", http.StatusBadRequest)
+				return false
+			}
 			cfg.AlertMinimumSeverity = relay.NormalizeAlertMinimumSeverity(*update.AlertMinimumSeverity)
 		}
 
