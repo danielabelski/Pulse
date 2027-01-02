@@ -5,6 +5,7 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -429,16 +430,15 @@ func TestDirectSplitEmailPartialRefusalDoesNotLeakAcrossBatches(t *testing.T) {
 		body       string
 	}
 	deliveries := make(chan delivery, 4)
-	attempt := 0
+	var attempt atomic.Int32
 	go func() {
 		for {
 			raw, acceptErr := listener.Accept()
 			if acceptErr != nil {
 				return
 			}
-			attempt++
-			n := attempt
-			func() {
+			n := attempt.Add(1)
+			go func() {
 				defer raw.Close()
 				_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
 				conn := textproto.NewConn(raw)
@@ -490,8 +490,7 @@ func TestDirectSplitEmailPartialRefusalDoesNotLeakAcrossBatches(t *testing.T) {
 	port, err := strconv.Atoi(portText)
 	require.NoError(t, err)
 
-	m := NewNotificationManager("")
-	t.Cleanup(m.Stop)
+	m := deferredContinuityManager(t, t.TempDir())
 	zeroDelay := 0
 	m.testEmailRetryDelay = &zeroDelay
 	cfg := EmailConfig{
@@ -506,12 +505,12 @@ func TestDirectSplitEmailPartialRefusalDoesNotLeakAcrossBatches(t *testing.T) {
 	now := time.Now().UTC()
 	firstAlert := &alerts.Alert{ID: "alert-a", Type: "cpu", Level: alerts.AlertLevelWarning, ResourceName: "node-a", Message: "CPU high on A", StartTime: now}
 	secondAlert := &alerts.Alert{ID: "alert-b", Type: "cpu", Level: alerts.AlertLevelWarning, ResourceName: "node-b", Message: "CPU high on B", StartTime: now}
-	job := notificationDeliveryJob{
+	job := m.bindDeliveryEpochs([]notificationDeliveryJob{{
 		Type:        "email",
 		Event:       eventAlert,
 		Alerts:      []*alerts.Alert{firstAlert, secondAlert},
 		EmailConfig: &cfg,
-	}
+	}})[0]
 
 	m.dispatchNotificationJobAsync(job, "direct split test")
 	var got []delivery
@@ -528,10 +527,8 @@ func TestDirectSplitEmailPartialRefusalDoesNotLeakAcrossBatches(t *testing.T) {
 
 	destKey := notificationDeliveryDestinationKey(job)
 	require.Eventually(t, func() bool {
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-		recA, okA := m.deliveryReceipts[notificationDeliveryReceiptKey(firstAlert, destKey)]
-		recB, okB := m.deliveryReceipts[notificationDeliveryReceiptKey(secondAlert, destKey)]
-		return okA && okB && recA.recipients == emailRecipientSet("10") && recB.recipients == ""
+		recA, okA, errA := m.GetQueue().deliveryReceipt(firstAlert, destKey)
+		recB, okB, errB := m.GetQueue().deliveryReceipt(secondAlert, destKey)
+		return errA == nil && errB == nil && okA && okB && recA.recipients == emailRecipientSet("10") && recB.recipients == ""
 	}, 5*time.Second, 5*time.Millisecond)
 }

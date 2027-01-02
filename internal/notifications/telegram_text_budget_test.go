@@ -374,6 +374,7 @@ func TestTelegramOversizedUnsplittableGroupFitsBeforeEscaping(t *testing.T) {
 	batch := telegramReportedAlerts()
 	for _, alert := range batch {
 		alert.Message = "group " + alert.ID + " <&> " + strings.Repeat("🧪<&>_\n", 400)
+		alert.Node = "node " + alert.ID + " " + strings.Repeat("🧪<&", 475)
 	}
 	originals := make([]*alerts.Alert, len(batch))
 	for i, alert := range batch {
@@ -396,6 +397,6 @@ func TestTelegramOversizedUnsplittableGroupFitsBeforeEscaping(t *testing.T) {
 	}
 	require.Contains(t, requests[0].content.text, "Details:")
 	require.Len(t, requests[0].content.links, 1)
-	require.Contains(t, requests[1].content.text, "Resolved: 3 alerts")
+	require.Contains(t, requests[1].content.text, "Resolved: 4 alerts")
 	require.Contains(t, requests[1].content.text, "Resolved At:")
 }

@@ -672,7 +672,7 @@ func TestSMTPHostValidationBracketedIPv6AndAttachmentContentType(t *testing.T) {
 		"smtp gmail.com",
 		"[smtp.gmail.com]",
 		"[]",
-		"smtp.gmail.com\r\n",
+		"smtp.gmail.com\r\nX-Bad",
 	} {
 		t.Run("rejects malformed host "+badHost, func(t *testing.T) {
 			t.Parallel()

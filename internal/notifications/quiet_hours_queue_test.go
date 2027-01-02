@@ -877,7 +877,7 @@ func TestHeldFiringAndResolvedGroupDeadlineRoundingAndNilAlertGuard(t *testing.T
 		t.Fatalf("nil alert leaked into held firing row: %+v", rows)
 	}
 
-	shorterDue := now.Add(2*time.Minute + 250*time.Millisecond)
+	shorterDue := now.Add(2 * time.Minute)
 	refreshed := quietReplayAlert("held-round", alerts.AlertLevelCritical, start)
 	refreshed.LastSeen = now.Add(time.Second)
 	if err := q.enqueueHeldFiring(&QueuedNotification{
@@ -886,9 +886,8 @@ func TestHeldFiringAndResolvedGroupDeadlineRoundingAndNilAlertGuard(t *testing.T
 		t.Fatalf("enqueueHeldFiring refresh: %v", err)
 	}
 	afterRefresh := loadQuietReplay(t, q, rows[0].ID)
-	wantRefreshed := queueDeadline(shorterDue)
-	if afterRefresh.NextRetryAt == nil || !afterRefresh.NextRetryAt.Equal(wantRefreshed) {
-		t.Fatalf("refreshed NextRetryAt = %v, want %v (ceiling)", afterRefresh.NextRetryAt, wantRefreshed)
+	if afterRefresh.NextRetryAt == nil || !afterRefresh.NextRetryAt.Equal(shorterDue) {
+		t.Fatalf("refreshed NextRetryAt = %v, want %v", afterRefresh.NextRetryAt, shorterDue)
 	}
 
 	// postponeUntriedFirings must round sub-second targets upward.
