@@ -931,11 +931,12 @@ jobs:
           PULSE_GO_COMPILE_HEAD: ${{ github.sha }}
         run: bash scripts/compile-go-tests.sh
 
-      # Save before dependent runners start, even when setup-go restored its
-      # older module-key cache. Only a successful real compilation gets here.
+      # Refresh backend race build objects on main after compilation passes so
+      # pull requests restore main's warm cache without saving 430-900 MiB
+      # branch caches that evict main from the 10 GiB repo cache limit.
       # Cache transport is optional; compilation and runtime are never optional.
       - name: Save backend race build objects
-        if: steps.race-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.race-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
