@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -314,6 +315,12 @@ class NpmAuditRetryTest(unittest.TestCase):
             )
             return result, recorded_calls
 
+    def run_checks_parallel(self, specs: list[tuple[tuple, dict]]) -> list[tuple]:
+        # Each run_check owns its own temporary directory and child env; keep
+        # concurrency bounded so smoke shards (up to 4 suites) stay predictable.
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(specs)))) as pool:
+            return list(pool.map(lambda spec: self.run_check(*spec[0], **spec[1]), specs))
+
     def assert_isolated_helpers(self, result) -> None:
         self.assertFalse(result.python_startup, result.stdout + result.stderr)
         self.assertEqual(len(result.python_calls), 6, result.stdout + result.stderr)
@@ -322,38 +329,44 @@ class NpmAuditRetryTest(unittest.TestCase):
         self.assertEqual(result.python_calls[3:], [b"-I", b"-S", b"-c"])
 
     def test_python_startup_cannot_replace_captured_positive_findings(self) -> None:
-        for startup in ("site", "shadow"):
-            for require in ("true", "false"):
-                with self.subTest(startup=startup, require=require):
-                    result, calls = self.run_check(
-                        "vulnerability-success", "all", require=require,
-                        python_startup=startup,
-                    )
-                    self.assertEqual(result.returncode, 1 if require == "true" else 0,
-                                     result.stdout + result.stderr)
-                    self.assertEqual(calls, ["audit --json"])
-                    self.assertIn("vulnerabilities present", result.stdout)
-                    self.assertIn("::error::" if require == "true" else "::warning::",
-                                  result.stdout)
-                    self.assertNotIn("no vulnerabilities", result.stdout)
-                    self.assertNotIn("retrying", result.stdout)
-                    self.assert_isolated_helpers(result)
+        cases = [(startup, require) for startup in ("site", "shadow") for require in ("true", "false")]
+        outcomes = self.run_checks_parallel([
+            (("vulnerability-success", "all"), {"require": require, "python_startup": startup})
+            for startup, require in cases
+        ])
+        for (startup, require), (result, calls) in zip(cases, outcomes):
+            with self.subTest(startup=startup, require=require):
+                self.assertEqual(result.returncode, 1 if require == "true" else 0,
+                                 result.stdout + result.stderr)
+                self.assertEqual(calls, ["audit --json"])
+                self.assertIn("vulnerabilities present", result.stdout)
+                self.assertIn("::error::" if require == "true" else "::warning::",
+                              result.stdout)
+                self.assertNotIn("no vulnerabilities", result.stdout)
+                self.assertNotIn("retrying", result.stdout)
+                self.assert_isolated_helpers(result)
 
     def test_clean_audit_ignores_caller_python_home_and_startup(self) -> None:
-        for startup in ("site", "shadow", "home"):
+        startups = ("site", "shadow", "home")
+        outcomes = self.run_checks_parallel([
+            (("success", "production", "--package-lock-only"), {"python_startup": startup})
+            for startup in startups
+        ])
+        for startup, (result, calls) in zip(startups, outcomes):
             with self.subTest(startup=startup):
-                result, calls = self.run_check("success", "production", "--package-lock-only",
-                                               python_startup=startup)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(calls, ["audit --json --package-lock-only --omit=dev"])
                 self.assertIn("no vulnerabilities", result.stdout)
                 self.assert_isolated_helpers(result)
 
     def test_python_startup_cannot_turn_unavailable_evidence_clean(self) -> None:
-        for startup in ("site", "shadow", "home"):
+        startups = ("site", "shadow", "home")
+        outcomes = self.run_checks_parallel([
+            (("garbage", "all"), {"attempts": 1, "python_startup": startup})
+            for startup in startups
+        ])
+        for startup, (result, calls) in zip(startups, outcomes):
             with self.subTest(startup=startup):
-                result, calls = self.run_check("garbage", "all", attempts=1,
-                                               python_startup=startup)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(calls, ["audit --json"])
                 self.assertIn("could not reach the advisory endpoint", result.stdout)
@@ -418,28 +431,29 @@ class NpmAuditRetryTest(unittest.TestCase):
         self.assertIn("retrying", result.stdout)
 
     def test_zero_summary_from_a_failed_or_signalled_audit_is_not_clean(self) -> None:
-        for mode in ["clean-failure", "clean-signal"]:
-            for require in ["true", "false"]:
-                with self.subTest(mode=mode, require=require):
-                    result, calls = self.run_check(mode, "all", require=require)
-                    self.assertEqual(result.returncode, 1 if require == "true" else 0,
-                                     result.stdout)
-                    self.assertEqual(calls, ["audit --json"] * 3, result.stdout)
-                    self.assertIn("could not reach the advisory endpoint", result.stdout)
-                    self.assertNotIn("no vulnerabilities", result.stdout)
-                    self.assertNotIn("vulnerabilities present", result.stdout)
-                    self.assertIn("::error::" if require == "true" else "::warning::",
-                                  result.stdout)
-                    self.assertIn("status 42" if mode == "clean-failure" else "status 143",
-                                  result.stdout)
+        cases = [(mode, require) for mode in ["clean-failure", "clean-signal"] for require in ["true", "false"]]
+        outcomes = self.run_checks_parallel([((mode, "all"), {"require": require}) for mode, require in cases])
+        for (mode, require), (result, calls) in zip(cases, outcomes):
+            with self.subTest(mode=mode, require=require):
+                self.assertEqual(result.returncode, 1 if require == "true" else 0,
+                                 result.stdout)
+                self.assertEqual(calls, ["audit --json"] * 3, result.stdout)
+                self.assertIn("could not reach the advisory endpoint", result.stdout)
+                self.assertNotIn("no vulnerabilities", result.stdout)
+                self.assertNotIn("vulnerabilities present", result.stdout)
+                self.assertIn("::error::" if require == "true" else "::warning::",
+                              result.stdout)
+                self.assertIn("status 42" if mode == "clean-failure" else "status 143",
+                              result.stdout)
 
     def test_zero_summary_written_before_timeout_is_not_clean(self) -> None:
-        for require in ["true", "false"]:
+        requires = ["true", "false"]
+        outcomes = self.run_checks_parallel([
+            (("clean-hang", "production"), {"require": require, "attempts": 1, "attempt_timeout": 1, "max_seconds": 5})
+            for require in requires
+        ])
+        for require, (result, calls) in zip(requires, outcomes):
             with self.subTest(require=require):
-                result, calls = self.run_check(
-                    "clean-hang", "production", require=require,
-                    attempts=1, attempt_timeout=1, max_seconds=5,
-                )
                 self.assertEqual(result.returncode, 1 if require == "true" else 0,
                                  result.stdout)
                 self.assertEqual(calls, ["audit --json --omit=dev"], result.stdout)
@@ -450,22 +464,22 @@ class NpmAuditRetryTest(unittest.TestCase):
                               result.stdout)
 
     def test_positive_findings_survive_zero_exit_or_timeout_without_requery(self) -> None:
-        for mode in ["vulnerability-success", "vulnerability-hang"]:
-            for require in ["true", "false"]:
-                with self.subTest(mode=mode, require=require):
-                    result, calls = self.run_check(
-                        mode, "all", require=require,
-                        attempts=3, attempt_timeout=1, max_seconds=5,
-                    )
-                    self.assertEqual(result.returncode, 1 if require == "true" else 0,
-                                     result.stdout)
-                    self.assertEqual(calls, ["audit --json"], result.stdout)
-                    self.assertIn("vulnerabilities present", result.stdout)
-                    self.assertNotIn("no vulnerabilities", result.stdout)
-                    self.assertNotIn("retrying", result.stdout)
-                    self.assertNotIn("could not reach the advisory endpoint", result.stdout)
-                    self.assertIn("::error::" if require == "true" else "::warning::",
-                                  result.stdout)
+        cases = [(mode, require) for mode in ["vulnerability-success", "vulnerability-hang"] for require in ["true", "false"]]
+        outcomes = self.run_checks_parallel([
+            ((mode, "all"), {"require": require, "attempts": 3, "attempt_timeout": 1, "max_seconds": 5})
+            for mode, require in cases
+        ])
+        for (mode, require), (result, calls) in zip(cases, outcomes):
+            with self.subTest(mode=mode, require=require):
+                self.assertEqual(result.returncode, 1 if require == "true" else 0,
+                                 result.stdout)
+                self.assertEqual(calls, ["audit --json"], result.stdout)
+                self.assertIn("vulnerabilities present", result.stdout)
+                self.assertNotIn("no vulnerabilities", result.stdout)
+                self.assertNotIn("retrying", result.stdout)
+                self.assertNotIn("could not reach the advisory endpoint", result.stdout)
+                self.assertIn("::error::" if require == "true" else "::warning::",
+                              result.stdout)
 
     def test_does_not_retry_a_vulnerability_report(self) -> None:
         result, calls = self.run_check("vulnerability", "all")
@@ -490,9 +504,10 @@ class NpmAuditRetryTest(unittest.TestCase):
         self.assertNotIn("retrying", result.stdout)
 
     def test_only_an_explicit_false_relaxes_a_vulnerability(self) -> None:
-        for require in ["", "False", "0", "no", "true"]:
+        requires = ["", "False", "0", "no", "true"]
+        outcomes = self.run_checks_parallel([(("vulnerability", "all"), {"require": require}) for require in requires])
+        for require, (result, calls) in zip(requires, outcomes):
             with self.subTest(require=require):
-                result, calls = self.run_check("vulnerability", "all", require=require)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertEqual(calls, ["audit --json"], result.stdout + result.stderr)
                 self.assertIn("::error::", result.stdout)
@@ -595,48 +610,55 @@ class NpmAuditRetryTest(unittest.TestCase):
         self.assertNotIn("\x1b", result.stdout)
 
     def test_package_findings_count_even_when_summary_is_missing_or_zero(self) -> None:
+        cases = []
         for metadata in [None, {}, {"vulnerabilities": {"total": 0}}]:
             for require in ["true", "false"]:
-                with self.subTest(metadata=metadata, require=require):
-                    report = {
-                        "vulnerabilities": {
-                            "dependency": {"name": "dependency", "severity": "high"}
-                        }
+                report = {
+                    "vulnerabilities": {
+                        "dependency": {"name": "dependency", "severity": "high"}
                     }
-                    if metadata is not None:
-                        report["metadata"] = metadata
-                    result, calls = self.run_check(
-                        "captured-vulnerability", "all", require=require, report=report
-                    )
-                    self.assertEqual(
-                        result.returncode, 1 if require == "true" else 0, result.stdout
-                    )
-                    self.assertEqual(calls, ["audit --json"], result.stdout)
-                    self.assertIn("vulnerabilities present", result.stdout)
-                    self.assertIn("package_records=1", result.stdout)
-                    self.assertNotIn("no vulnerabilities", result.stdout)
+                }
+                if metadata is not None:
+                    report["metadata"] = metadata
+                cases.append((metadata, require, report))
+        outcomes = self.run_checks_parallel([
+            (("captured-vulnerability", "all"), {"require": require, "report": report})
+            for _, require, report in cases
+        ])
+        for (metadata, require, _), (result, calls) in zip(cases, outcomes):
+            with self.subTest(metadata=metadata, require=require):
+                self.assertEqual(
+                    result.returncode, 1 if require == "true" else 0, result.stdout
+                )
+                self.assertEqual(calls, ["audit --json"], result.stdout)
+                self.assertIn("vulnerabilities present", result.stdout)
+                self.assertIn("package_records=1", result.stdout)
+                self.assertNotIn("no vulnerabilities", result.stdout)
 
     def test_positive_severity_counts_count_without_a_consistent_total(self) -> None:
+        cases = []
         for severity in ["info", "low", "moderate", "high", "critical"]:
             for total in [None, 0]:
                 for require in ["true", "false"]:
-                    with self.subTest(severity=severity, total=total, require=require):
-                        counts = {severity: 1}
-                        if total is not None:
-                            counts["total"] = total
-                        report = {
-                            "metadata": {"vulnerabilities": counts},
-                            "error": {"code": "ETIMEDOUT"},
-                        }
-                        result, calls = self.run_check(
-                            "captured-vulnerability", "production",
-                            require=require, report=report,
-                        )
-                        self.assertEqual(
-                            result.returncode, 1 if require == "true" else 0, result.stdout
-                        )
-                        self.assertEqual(calls, ["audit --json --omit=dev"], result.stdout)
-                        self.assertIn("vulnerabilities present", result.stdout)
+                    counts = {severity: 1}
+                    if total is not None:
+                        counts["total"] = total
+                    report = {
+                        "metadata": {"vulnerabilities": counts},
+                        "error": {"code": "ETIMEDOUT"},
+                    }
+                    cases.append((severity, total, require, report))
+        outcomes = self.run_checks_parallel([
+            (("captured-vulnerability", "production"), {"require": require, "report": report})
+            for _, _, require, report in cases
+        ])
+        for (severity, total, require, _), (result, calls) in zip(cases, outcomes):
+            with self.subTest(severity=severity, total=total, require=require):
+                self.assertEqual(
+                    result.returncode, 1 if require == "true" else 0, result.stdout
+                )
+                self.assertEqual(calls, ["audit --json --omit=dev"], result.stdout)
+                self.assertIn("vulnerabilities present", result.stdout)
 
     def test_malformed_zero_verdicts_cannot_pass_as_clean(self) -> None:
         zero_counts = dict.fromkeys(
@@ -657,20 +679,21 @@ class NpmAuditRetryTest(unittest.TestCase):
                 "error": {"code": "ENOAUDIT"},
             },
         ])
-        for report in reports:
-            for require in ["true", "false"]:
-                with self.subTest(report=report, require=require):
-                    result, calls = self.run_check(
-                        "captured-report", "all", require=require, report=report
-                    )
-                    self.assertEqual(
-                        result.returncode, 1 if require == "true" else 0, result.stdout
-                    )
-                    self.assertEqual(calls, ["audit --json"] * 3, result.stdout)
-                    self.assertNotIn("no vulnerabilities", result.stdout)
-                    self.assertIn("could not reach", result.stdout)
-                    if require == "false":
-                        self.assertIn("::warning::", result.stdout)
+        cases = [(report, require) for report in reports for require in ["true", "false"]]
+        outcomes = self.run_checks_parallel([
+            (("captured-report", "all"), {"require": require, "report": report})
+            for report, require in cases
+        ])
+        for (report, require), (result, calls) in zip(cases, outcomes):
+            with self.subTest(report=report, require=require):
+                self.assertEqual(
+                    result.returncode, 1 if require == "true" else 0, result.stdout
+                )
+                self.assertEqual(calls, ["audit --json"] * 3, result.stdout)
+                self.assertNotIn("no vulnerabilities", result.stdout)
+                self.assertIn("could not reach", result.stdout)
+                if require == "false":
+                    self.assertIn("::warning::", result.stdout)
 
     def test_summary_cannot_emit_untrusted_metadata_as_workflow_commands(self) -> None:
         unsafe = "0\n::error::injected metadata\x1b[31m"
@@ -698,9 +721,10 @@ class NpmAuditRetryTest(unittest.TestCase):
         self.assertIn("no vulnerabilities", result.stdout)
 
     def test_persistent_outage_fails_when_a_result_is_required(self) -> None:
-        for require in ["true", "", "False"]:
+        requires = ["true", "", "False"]
+        outcomes = self.run_checks_parallel([(("transient-failure", "all"), {"require": require}) for require in requires])
+        for require, (result, calls) in zip(requires, outcomes):
             with self.subTest(require=require):
-                result, calls = self.run_check("transient-failure", "all", require=require)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(calls, ["audit --json"] * 3)
                 self.assertIn("could not reach", result.stdout)

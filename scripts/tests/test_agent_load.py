@@ -231,7 +231,7 @@ class AgentLoadTests(unittest.TestCase):
 
     def test_fragmented_state_with_interleaved_ping_is_one_update(self):
         FakePulse.dashboard_mode = "fragmented"
-        code, stats = self.drive()
+        code, stats = self.drive("--duration", "1.2")
         self.assertEqual(code, 0)
         self.assertEqual(stats["dashboard"]["messages"], 3)
         self.assertEqual(stats["dashboard"]["state_messages"], 2)
@@ -251,7 +251,7 @@ class AgentLoadTests(unittest.TestCase):
 
     def test_rejected_reports_fail_the_run(self):
         FakePulse.reject_reports = True
-        code, stats = self.drive()
+        code, stats = self.drive("--duration", "1.2")
         self.assertEqual(code, 1)
         self.assertEqual(sum(stats["accepted"].values()), 0)
         self.assertEqual(stats["statuses"].keys(), {"400"})
