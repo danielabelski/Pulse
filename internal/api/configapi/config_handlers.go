@@ -2662,6 +2662,11 @@ func HostsShareResolvedIdentity(existingHost, candidateHost string) bool {
 // Proxmox hosts with the same hostname (Issue #891) must not share one.
 func (h *ConfigHandlers) disambiguateNodeName(ctx context.Context, name, host, nodeType string) string {
 	cfg := h.getConfig(ctx)
+	config.Mu.RLock()
+	defer config.Mu.RUnlock()
+	if nodeType == "pmg" {
+		return uniqueConnectionName(name, host, pmgConnectionNames(cfg.PMGInstances))
+	}
 	return disambiguateNodeNameInSlices(cfg.PVEInstances, cfg.PBSInstances, name, host, nodeType)
 }
 

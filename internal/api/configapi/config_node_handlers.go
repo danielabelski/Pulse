@@ -806,8 +806,7 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Disambiguate name if duplicate hostnames exist (Issue #891)
-		pmgDisplayName := uniqueConnectionName(req.Name, host,
-			pmgConnectionNames(h.getConfig(r.Context()).PMGInstances))
+		pmgDisplayName := h.disambiguateNodeName(r.Context(), req.Name, host, "pmg")
 
 		pmgInstance := config.PMGInstance{
 			Name:                         pmgDisplayName,
@@ -1358,6 +1357,8 @@ const nodeHostConfiguredMessage = "A node with this host URL already exists"
 
 // nodeHostConfigured reports whether a connection of nodeType already uses host.
 func nodeHostConfigured(cfg *config.Config, nodeType, host string) bool {
+	config.Mu.RLock()
+	defer config.Mu.RUnlock()
 	switch nodeType {
 	case "pve":
 		return slices.ContainsFunc(cfg.PVEInstances, func(node config.PVEInstance) bool { return node.Host == host })
