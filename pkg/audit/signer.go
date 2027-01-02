@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rcourtman/pulse-go-rewrite/internal/securityutil"
 	"github.com/rs/zerolog/log"
 )
 
@@ -73,7 +74,7 @@ func NewSigner(dataDir string, cryptoMgr CryptoEncryptor) (*Signer, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to encrypt migrated audit signing key: %w", err)
 			}
-			if err := os.WriteFile(keyPath, rewritten, 0600); err != nil {
+			if err := securityutil.WriteSecureStorageFile(keyPath, rewritten, 0700, 0600); err != nil {
 				return nil, fmt.Errorf("failed to rewrite audit signing key: %w", err)
 			}
 		}
@@ -97,14 +98,9 @@ func NewSigner(dataDir string, cryptoMgr CryptoEncryptor) (*Signer, error) {
 		return nil, fmt.Errorf("failed to encrypt audit signing key: %w", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0700); err != nil {
-		return nil, fmt.Errorf("failed to create directory for audit signing key: %w", err)
-	}
-
-	if err := os.WriteFile(keyPath, encryptedKey, 0600); err != nil {
-		// A full disk leaves an empty file, which every later start would
-		// refuse as a damaged key.
-		_ = os.Remove(keyPath)
+	// Written whole or not at all: a full disk or a crash must not leave a
+	// damaged key, which every later start would refuse.
+	if err := securityutil.WriteSecureStorageFile(keyPath, encryptedKey, 0700, 0600); err != nil {
 		return nil, fmt.Errorf("failed to save audit signing key: %w", err)
 	}
 
