@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PatrolDigest } from '@/api/patrol';
+import { eventBus } from '@/stores/events';
 
 const apiMocks = vi.hoisted(() => ({ getDigest: vi.fn() }));
 
@@ -596,5 +597,27 @@ describe('PatrolWeeklyDigestCard', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('clears the previous org digest and drops late reads on org switch', async () => {
+    let resolveStale!: (value: PatrolDigest) => void;
+    apiMocks.getDigest
+      .mockResolvedValueOnce(digest({ runs: { ...digest().runs, total: 38 } }))
+      .mockReturnValueOnce(new Promise<PatrolDigest>((resolve) => (resolveStale = resolve)))
+      .mockResolvedValueOnce(digest({ runs: { ...digest().runs, total: 7 } }));
+
+    render(() => <PatrolWeeklyDigestCard />);
+    expect(await screen.findByText('38')).toBeInTheDocument();
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    eventBus.emit('org_switched', 'org-b');
+
+    expect(screen.queryByText('38')).not.toBeInTheDocument();
+    expect(await screen.findByText('7')).toBeInTheDocument();
+
+    resolveStale(digest({ runs: { ...digest().runs, total: 99 } }));
+    await Promise.resolve();
+    expect(screen.queryByText('99')).not.toBeInTheDocument();
+    expect(screen.getByText('7')).toBeInTheDocument();
   });
 });

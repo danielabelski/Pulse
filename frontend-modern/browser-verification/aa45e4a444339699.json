@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "base_sha": "28ef6b6ed85ea44cbff430289c85ddaa86104836",
+  "verified_at": "2027-01-02T16:24:22Z",
+  "result": "passed",
+  "changed_paths": [
+    "frontend-modern/src/features/patrol/PatrolIntelligenceSurface.tsx",
+    "frontend-modern/src/features/patrol/PatrolLogPanel.tsx",
+    "frontend-modern/src/features/patrol/PatrolObjectivesPanel.tsx",
+    "frontend-modern/src/features/patrol/PatrolRecentWorkPanel.tsx",
+    "frontend-modern/src/features/patrol/PatrolUpdatesPanel.tsx",
+    "frontend-modern/src/features/patrol/PatrolWeeklyDigestCard.tsx",
+    "frontend-modern/src/stores/patrolAttention.ts",
+    "frontend-modern/src/stores/patrolRounds.ts",
+    "frontend-modern/src/stores/patrolWatches.ts"
+  ],
+  "content_sha256": {
+    "frontend-modern/src/features/patrol/PatrolIntelligenceSurface.tsx": "8298a64d4ceba18460d71619d79833db8da872edf0d5a5f4044b0272b28bc2ae",
+    "frontend-modern/src/features/patrol/PatrolLogPanel.tsx": "edd2b39ae6f300f84216ef8879e797a097663cab9f2cd4a54a5c7fb88a246376",
+    "frontend-modern/src/features/patrol/PatrolObjectivesPanel.tsx": "b0b5c309f731f42b2c65dc86e3adafd84b832488374ff5915322dc47dcd15377",
+    "frontend-modern/src/features/patrol/PatrolRecentWorkPanel.tsx": "261aa46b79c283c9316dbdc138f7796bbe2a9d3a82c7b8ed0aef0e87aacd4ad0",
+    "frontend-modern/src/features/patrol/PatrolUpdatesPanel.tsx": "4acd9d903f7bd4638b6b7288783f57a872cf589465d5d73e8b5a7e35dad4ae66",
+    "frontend-modern/src/features/patrol/PatrolWeeklyDigestCard.tsx": "3aa7f72293929963666ab80192ab72e7ee93d89b8997f99748d70f5d3295b7b3",
+    "frontend-modern/src/stores/patrolAttention.ts": "8a178346600e1fb2c7d3ba426584cd06691f415f8febe8e2c3e43b0b3b1b4b36",
+    "frontend-modern/src/stores/patrolRounds.ts": "1f303e63533f715816432c4455aeeaebad9fc756f6c1babf10838f86de6b41d0",
+    "frontend-modern/src/stores/patrolWatches.ts": "86cdd5d4d0807f0846b839f2d5da2d6b3b46cf7e71dc95471a84bc1ccbe0ba07"
+  },
+  "routes": [
+    "/patrol",
+    "/patrol/protection",
+    "/patrol/activity"
+  ],
+  "viewports": [
+    {
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "states": [
+    "Matched before (28ef6b6ed85) and after production Vite bundles served over loopback HTTP and exercised in headless Chromium via pulse-worker-browser across desktop (1440x900) and narrow (390x844) viewports in both light and dark themes with identical multi-org (Acme Homelab vs Beta Studio) API fixtures.",
+    "/patrol/protection after switching from Acme Homelab to Beta Studio while editing an automatic update schedule and viewing a stopped-changes banner: before leaked Acme's stop banner, open acme-app-vm schedule draft, Acme objective, and blank header round status; after clears all Acme state, reloads Beta Studio schedule and objective, and restores PatrolPageHeader round summary and Look now control.",
+    "/patrol/activity after switching from Acme Homelab to Beta Studio: before leaked Acme Jellyfin under Fixes that worked; after clears Acme receipts and renders Beta Postgres alongside Beta Studio log entries and weekly digest.",
+    "/patrol?attention=attn-acme-1 after switching from Acme Homelab to Beta Studio while reviewing an Acme alert: before remained stuck in Acme's alert review workbench with stale ?attention=attn-acme-1 URL and missing header status; after closes the workbench, strips ?attention= to /patrol, and renders Beta Studio rounds, checks, and update history.",
+    "Zero console errors, zero page errors, and 0px horizontal overflow across all four profiles; matched before and after captures inspected directly with native image viewing."
+  ],
+  "interactions": [
+    "Opened /patrol/protection in Acme Homelab, clicked Change on automatic updates to open the schedule editor, then switched organizations via #org-switcher-select to Beta Studio.",
+    "Opened /patrol/activity in Acme Homelab, waited for Acme Jellyfin receipt and $1.23 spend to render, switched via #org-switcher-select to Beta Studio, and scrolled to Fixes that worked.",
+    "Opened /patrol?attention=attn-acme-1 in Acme Homelab to enter the alert review workbench, waited for Back to Patrol findings, then switched via #org-switcher-select to Beta Studio and verified workbench dismissal, URL cleanup, and Beta Studio overview data."
+  ]
+}

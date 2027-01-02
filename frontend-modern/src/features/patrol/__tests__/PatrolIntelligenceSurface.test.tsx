@@ -4,6 +4,7 @@ import { createSignal, onMount, type JSX } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { patrolRoundsStore } from '@/stores/patrolRounds';
+import { eventBus } from '@/stores/events';
 import * as policy from '@/stores/sessionPresentationPolicy';
 import * as releases from '@/utils/featureReleases';
 import { setKioskMode } from '@/utils/url';
@@ -798,5 +799,18 @@ describe('PatrolIntelligenceSurface finding handoff', () => {
     renderSurface();
 
     expect(patrolState.lastDigestEffectiveMode).toBe('monitor');
+  });
+
+  it('closes org-A alert review and clears attention query on org switch', async () => {
+    window.history.replaceState(null, '', '/patrol?attention=org-a-item');
+    renderSurface();
+    expect(screen.getByRole('button', { name: 'Back to Patrol findings' })).toBeInTheDocument();
+
+    eventBus.emit('org_switched', 'org-b');
+
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Back to Patrol findings' })).toBeNull(),
+    );
+    expect(window.location.search).toBe('');
   });
 });

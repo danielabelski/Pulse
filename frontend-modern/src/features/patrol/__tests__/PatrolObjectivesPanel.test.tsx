@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { Route, Router } from '@solidjs/router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { eventBus } from '@/stores/events';
 import { PatrolObjectivesPanel } from '../PatrolObjectivesPanel';
 
 const api = vi.hoisted(() => ({
@@ -60,7 +61,7 @@ const renderPanel = () =>
 
 describe('PatrolObjectivesPanel', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     api.get.mockResolvedValue([]);
     api.create.mockResolvedValue({ ...objective, id: 'created-objective', revision: 1 });
     api.update.mockResolvedValue({ ...objective, revision: 4 });
@@ -253,5 +254,78 @@ describe('PatrolObjectivesPanel', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('What Patrol is watching could not be loaded.');
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
+  it('clears org-A objectives, closes the edit dialog, and reloads on org switch', async () => {
+    let resolveStaleRefresh!: (value: (typeof objective)[]) => void;
+    api.get
+      .mockResolvedValueOnce([{ ...objective, id: 'org-a-obj', brief: 'Org A camera watch' }])
+      .mockReturnValueOnce(new Promise((resolve) => (resolveStaleRefresh = resolve)))
+      .mockResolvedValueOnce([{ ...objective, id: 'org-b-obj', brief: 'Org B database watch' }]);
+
+    renderPanel();
+    expect(await screen.findByText('Org A camera watch')).toBeInTheDocument();
+
+    // Start a quiet org-A refresh before opening Edit so the stale promise is in flight.
+    document.dispatchEvent(new Event('visibilitychange'));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('dialog', { name: 'Edit instruction' })).toBeInTheDocument();
+
+    eventBus.emit('org_switched', 'org-b');
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByText('Org A camera watch')).not.toBeInTheDocument();
+    expect(await screen.findByText('Org B database watch')).toBeInTheDocument();
+
+    resolveStaleRefresh([{ ...objective, id: 'org-a-stale', brief: 'Org A stale leak' }]);
+    await Promise.resolve();
+    expect(screen.queryByText('Org A stale leak')).not.toBeInTheDocument();
+    expect(screen.getByText('Org B database watch')).toBeInTheDocument();
+  });
+
+  it('isolates per-row mutations and disables Edit and dialog Close while busy', async () => {
+    let resolvePauseA!: (value: Omit<typeof objective, 'status'> & { status: 'paused' }) => void;
+    let resolvePauseB!: (value: Omit<typeof objective, 'status'> & { status: 'paused' }) => void;
+    api.get.mockResolvedValue([
+      { ...objective, id: 'obj-a', brief: 'Watch alpha' },
+      { ...objective, id: 'obj-b', brief: 'Watch beta' },
+    ]);
+    api.update
+      .mockReturnValueOnce(new Promise((resolve) => (resolvePauseA = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolvePauseB = resolve)));
+
+    renderPanel();
+    expect(await screen.findByText('Watch alpha')).toBeInTheDocument();
+
+    const pauseButtons = screen.getAllByRole('button', { name: 'Pause' });
+    const editButtons = screen.getAllByRole('button', { name: 'Edit' });
+    fireEvent.click(pauseButtons[0]);
+    expect(pauseButtons[0]).toBeDisabled();
+    expect(editButtons[0]).toBeDisabled();
+    expect(pauseButtons[1]).toBeEnabled();
+
+    fireEvent.click(pauseButtons[1]);
+    expect(pauseButtons[0]).toBeDisabled();
+    expect(pauseButtons[1]).toBeDisabled();
+
+    resolvePauseB({ ...objective, id: 'obj-b', revision: 4, status: 'paused' });
+    await waitFor(() => expect(pauseButtons[1]).toBeEnabled());
+    expect(pauseButtons[0]).toBeDisabled();
+    expect(editButtons[0]).toBeDisabled();
+
+    resolvePauseA({ ...objective, id: 'obj-a', revision: 4, status: 'paused' });
+    await waitFor(() => expect(editButtons[0]).toBeEnabled());
+
+    let resolveCreate!: (value: typeof objective) => void;
+    api.create.mockReturnValueOnce(new Promise((resolve) => (resolveCreate = resolve)));
+    fireEvent.click(screen.getByRole('button', { name: 'Add instruction' }));
+    fireEvent.input(screen.getByLabelText('What should Patrol look after?'), {
+      target: { value: 'Watch gamma' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Start watching' }));
+    expect(screen.getByRole('button', { name: 'Close instruction dialog' })).toBeDisabled();
+    expect(screen.getByLabelText('What should Patrol look after?')).toBeDisabled();
+    resolveCreate({ ...objective, id: 'obj-c', brief: 'Watch gamma', revision: 1 });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
 });

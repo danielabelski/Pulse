@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PatrolWorkReceipt, PatrolWorkReceiptListResponse } from '@/api/patrolAttention';
+import { eventBus } from '@/stores/events';
 
 const apiMocks = vi.hoisted(() => ({ getReceipts: vi.fn() }));
 
@@ -254,5 +255,27 @@ describe('PatrolRecentWorkPanel', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('clears org-A receipts and drops late reads on org switch', async () => {
+    const stale = pendingRead();
+    apiMocks.getReceipts
+      .mockResolvedValueOnce(response([receipt({ resourceName: 'Org A Jellyfin' })]))
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce(response([receipt({ resourceName: 'Org B Postgres' })]));
+
+    render(() => <PatrolRecentWorkPanel />);
+    expect(await screen.findByText('Org A Jellyfin')).toBeInTheDocument();
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    eventBus.emit('org_switched', 'org-b');
+
+    expect(screen.queryByText('Org A Jellyfin')).toBeNull();
+    expect(await screen.findByText('Org B Postgres')).toBeInTheDocument();
+
+    stale.resolve(response([receipt({ resourceName: 'Org A Late' })]));
+    await Promise.resolve();
+    expect(screen.queryByText('Org A Late')).toBeNull();
+    expect(screen.getByText('Org B Postgres')).toBeInTheDocument();
   });
 });

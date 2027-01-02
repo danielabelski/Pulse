@@ -3,6 +3,7 @@ import CheckCircleIcon from 'lucide-solid/icons/circle-check';
 import RefreshIcon from 'lucide-solid/icons/refresh-cw';
 import { getPatrolWorkReceipts, type PatrolWorkReceipt } from '@/api/patrolAttention';
 import { Button } from '@/components/shared/Button';
+import { eventBus } from '@/stores/events';
 import {
   formatActionName,
   getActionResourcePresentation,
@@ -57,12 +58,19 @@ export function PatrolRecentWorkPanel(props: { onInitialLoad?: () => void } = {}
     const refresh = () => {
       if (document.visibilityState === 'visible') void load(true);
     };
+    const offOrg = eventBus.on('org_switched', () => {
+      pending = undefined;
+      setItems([]);
+      setError('');
+      void load();
+    });
     const timer = window.setInterval(() => {
       if (!pending) refresh();
     }, 30_000);
     document.addEventListener('visibilitychange', refresh);
     onCleanup(() => {
       pending = undefined;
+      offOrg();
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     });
