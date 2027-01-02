@@ -35,7 +35,7 @@ func (nq *NotificationQueue) enqueueResolvedGroup(notif *QueuedNotification, win
 	if err := nq.bindQueuedRecoveryEpochLocked(notif); err != nil {
 		return err
 	}
-	now := time.Now()
+	now := nq.currentTime()
 	method := "resolved-group"
 	// With a live rule, only the grouping window is fixed. The worker
 	// checks quiet hours at its end, including across a restart.
@@ -62,7 +62,7 @@ func (nq *NotificationQueue) enqueueResolvedGroup(notif *QueuedNotification, win
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		// Queue deadlines have second precision: round up rather than sending early.
-		deadline := now.Add(window).Truncate(time.Second).Add(time.Second)
+		deadline := queueDeadline(now.Add(window))
 		if notif.NextRetryAt == nil || notif.NextRetryAt.Before(deadline) {
 			notif.NextRetryAt = &deadline
 		}

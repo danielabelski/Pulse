@@ -160,9 +160,10 @@ func (nq *NotificationQueue) wake() {
 func (nq *NotificationQueue) postponeUntriedFirings(at time.Time) error {
 	nq.mu.Lock()
 	defer nq.mu.Unlock()
+	due := queueDeadline(at).Unix()
 	_, err := nq.db.Exec(`UPDATE notification_queue SET next_retry_at = ?, method = ?, last_error = NULLIF(last_error, ?)
   WHERE status = 'pending' AND attempts = 0 AND last_attempt IS NULL AND type NOT LIKE '%'||?
-   AND COALESCE(next_retry_at, 0) < ?`, at.Unix(), resumedMethod, webhookRateHoldMessage, queueTypeSuffixResolved, at.Unix())
+   AND COALESCE(next_retry_at, 0) < ?`, due, resumedMethod, webhookRateHoldMessage, queueTypeSuffixResolved, due)
 	return err
 }
 
@@ -475,10 +476,13 @@ func (nq *NotificationQueue) enqueueHeldFiring(notif *QueuedNotification) error 
 	}
 	var added []*alerts.Alert
 	for _, incoming := range notif.Alerts {
+		if incoming == nil {
+			continue
+		}
 		found := false
 		for id, batch := range waiting {
 			for i, held := range batch {
-				if incoming == nil || held == nil || incoming.StartTime.IsZero() ||
+				if held == nil || incoming.StartTime.IsZero() ||
 					held.ID != incoming.ID || !held.StartTime.Equal(incoming.StartTime) {
 					continue
 				}
@@ -616,7 +620,7 @@ func (nq *NotificationQueue) dropSupersededRecoveries(notif *QueuedNotification)
 		return true, nil
 	}
 	if len(kept) == 0 {
-		return false, nq.updateNotificationStatusNoLock(notif.ID, QueueStatusCancelled, reason, time.Now())
+		return false, nq.updateNotificationStatusNoLock(notif.ID, QueueStatusCancelled, reason, nq.currentTime())
 	}
 	if err := nq.rewritePendingAlertsLocked(notif.ID, notif.DestinationID, kept); err != nil {
 		return false, fmt.Errorf("drop outdated recovery: %w", err)
@@ -745,7 +749,7 @@ func (nq *NotificationQueue) dropHeldFirings(notif *QueuedNotification, current 
 		case len(batch):
 			continue
 		case 0:
-			err = nq.updateNotificationStatusNoLock(id, QueueStatusCancelled, "A newer message about this alert was sent", time.Now())
+			err = nq.updateNotificationStatusNoLock(id, QueueStatusCancelled, "A newer message about this alert was sent", nq.currentTime())
 		default:
 			err = nq.rewritePendingAlertsLocked(id, notif.DestinationID, kept)
 		}
