@@ -108,6 +108,10 @@ class SliceTest(unittest.TestCase):
         self.assertEqual(runner.test_filter(names, [names[1]])[0], "-skip")
         self.assertEqual(runner.binary_test_filter(["-run", "^(TestA)$"]), ["-test.run", "^(TestA)$"])
         self.assertEqual(runner.binary_test_filter(["-skip", "^(TestA)$"]), ["-test.skip", "^(TestA)$"])
+        self.assertEqual(runner.slice_parallel_flags("scripts/installtests"), ["-test.parallel=4"])
+        self.assertEqual(runner.slice_parallel_flags("internal/monitoring"), ["-test.parallel=4"])
+        self.assertEqual(runner.slice_parallel_flags("internal/notifications"), [])
+        self.assertEqual(runner.slice_parallel_flags("pkg/metrics"), [])
         with self.assertRaises(ValueError):
             runner.binary_test_filter(["-count", "1"])
         with self.assertRaises(ValueError):
@@ -360,6 +364,11 @@ sys.exit(2)
                     "testbin", "./" + package, "-test.paniconexit0", "-test.v=test2json",
                     "-test.timeout=50m",
                 ])
+                expected_parallel = runner.slice_parallel_flags(package)
+                self.assertEqual(
+                    [arg for arg in run_calls[0] if arg.startswith("-test.parallel=")],
+                    expected_parallel,
+                )
                 self.assertEqual(sum(x in run_calls[0] for x in ("-test.run", "-test.skip")), 1)
                 self.assertEqual(json_calls, [["tool", "test2json", "-t", "-p", runner.MODULE + package]])
             self.assertEqual(selected, ['TestZ', 'TestA', 'FuzzB', 'ExampleC', 'TestLast'])
