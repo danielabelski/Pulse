@@ -110,8 +110,9 @@ class BackendBuildCacheTest(unittest.TestCase):
         self.assertEqual(save, {
             "name": SAVE,
             # GitHub's implicit success() must remain in effect. A failed or
-            # cancelled compiler must never publish a newly prepared cache.
-            "if": "steps.race-cache.outputs.cache-hit != 'true'",
+            # cancelled compiler must never publish a newly prepared cache, and
+            # pull requests restore main's cache without saving branch caches.
+            "if": "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.race-cache.outputs.cache-hit != 'true'",
             "continue-on-error": True,
             "uses": f"actions/cache/save@{CACHE_ACTION}",
             "with": {"path": CACHE_PATH, "key": "${{ steps.race-cache.outputs.cache-primary-key }}"},
