@@ -4,7 +4,12 @@ import { ExternalTextLink } from '@/components/shared/ExternalTextLink';
 import { LoadingSpinner } from '@/components/shared/LoadingSpinner';
 import { SelectionCardGroup } from '@/components/shared/SelectionCardGroup';
 import { getAISettingsSetupDialogPresentation } from '@/utils/aiSettingsPresentation';
+import { AIProviderFieldFeedback } from '@/components/Settings/AIProviderConfigurationSection';
 import { ChatGPTSignIn } from '@/components/Settings/ChatGPTSignIn';
+import {
+  getAIProviderApiKeyIssue,
+  getAIProviderUrlIssue,
+} from '@/components/Settings/aiProviderValidation';
 import type { AIProvider, AISettings as AISettingsType } from '@/types/ai';
 import {
   AI_SETUP_PROVIDER_OPTIONS,
@@ -41,6 +46,19 @@ export const AISettingsDialogs: Component<AISettingsDialogsProps> = (props) => {
   const isSubscriptionAgent = () =>
     props.setupProvider() === 'codex-subscription' ||
     props.setupProvider() === 'claude-subscription';
+  const setupApiKeyIssue = () =>
+    !isSubscriptionAgent() && !isChatGPT() && props.setupProvider() !== 'ollama'
+      ? getAIProviderApiKeyIssue(props.setupProvider(), props.setupApiKey(), {
+          allowForeignKeyPrefix:
+            props.setupProvider() === 'openai' &&
+            Boolean(props.settings()?.openai_base_url?.trim()),
+          switchActionPrefix: 'Switch to',
+        })
+      : null;
+  const setupOllamaUrlIssue = () =>
+    props.setupProvider() === 'ollama'
+      ? getAIProviderUrlIssue('ollama', props.setupOllamaUrl())
+      : null;
 
   return (
     <>
@@ -95,7 +113,22 @@ export const AISettingsDialogs: Component<AISettingsDialogsProps> = (props) => {
                             value={props.setupApiKey()}
                             onInput={(event) => props.setSetupApiKey(event.currentTarget.value)}
                             placeholder={setupProviderConfig().placeholder}
+                            aria-invalid={setupApiKeyIssue() ? 'true' : undefined}
+                            aria-describedby={
+                              setupApiKeyIssue() ? 'ai-setup-api-key-issue' : undefined
+                            }
                             class="w-full px-3 py-2 border border-border rounded-md bg-surface focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                          />
+                          <AIProviderFieldFeedback
+                            id="ai-setup-api-key-issue"
+                            issue={setupApiKeyIssue()}
+                            disabled={props.setupSaving()}
+                            onApplyIssue={(issue) => {
+                              if (issue.targetProvider) {
+                                props.setSetupProvider(issue.targetProvider);
+                              }
+                              props.setSetupApiKey(issue.suggestedValue!);
+                            }}
                           />
                           <p class="text-xs text-muted mt-1.5">
                             <ExternalTextLink href={setupProviderConfig().actionLinkHref}>
@@ -119,7 +152,17 @@ export const AISettingsDialogs: Component<AISettingsDialogsProps> = (props) => {
                         value={props.setupOllamaUrl()}
                         onInput={(event) => props.setSetupOllamaUrl(event.currentTarget.value)}
                         placeholder="http://localhost:11434"
+                        aria-invalid={setupOllamaUrlIssue() ? 'true' : undefined}
+                        aria-describedby={
+                          setupOllamaUrlIssue() ? 'ai-setup-ollama-url-issue' : undefined
+                        }
                         class="w-full px-3 py-2 border border-border rounded-md focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                      />
+                      <AIProviderFieldFeedback
+                        id="ai-setup-ollama-url-issue"
+                        issue={setupOllamaUrlIssue()}
+                        disabled={props.setupSaving()}
+                        onApplyIssue={(issue) => props.setSetupOllamaUrl(issue.suggestedValue!)}
                       />
                       <p class="text-xs text-muted mt-1.5">
                         Ollama runs locally - no API key needed
@@ -160,8 +203,9 @@ export const AISettingsDialogs: Component<AISettingsDialogsProps> = (props) => {
                   (!isSubscriptionAgent() &&
                     !isChatGPT() &&
                     props.setupProvider() !== 'ollama' &&
-                    !props.setupApiKey().trim()) ||
-                  (props.setupProvider() === 'ollama' && !props.setupOllamaUrl().trim())
+                    (!props.setupApiKey().trim() || Boolean(setupApiKeyIssue()))) ||
+                  (props.setupProvider() === 'ollama' &&
+                    (!props.setupOllamaUrl().trim() || Boolean(setupOllamaUrlIssue())))
                 }
               >
                 {props.setupSaving() && <LoadingSpinner size="md" tone="inverse" />}
