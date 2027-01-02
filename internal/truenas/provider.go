@@ -931,16 +931,20 @@ func metricsFromTrueNASApp(app App, hostMemoryTotalBytes int64) *unifiedresource
 			Unit:   "bytes/s",
 			Source: unifiedresources.SourceTrueNAS,
 		},
-		DiskRead: &unifiedresources.MetricValue{
+	}
+	if !stats.diskReadRateUnknown {
+		metrics.DiskRead = &unifiedresources.MetricValue{
 			Value:  stats.DiskReadRate,
 			Unit:   "bytes/s",
 			Source: unifiedresources.SourceTrueNAS,
-		},
-		DiskWrite: &unifiedresources.MetricValue{
+		}
+	}
+	if !stats.diskWriteRateUnknown {
+		metrics.DiskWrite = &unifiedresources.MetricValue{
 			Value:  stats.DiskWriteRate,
 			Unit:   "bytes/s",
 			Source: unifiedresources.SourceTrueNAS,
-		},
+		}
 	}
 
 	memoryUsed := stats.MemoryBytes
@@ -1270,9 +1274,11 @@ func enrichAppStatsFromPreviousSnapshot(current *FixtureSnapshot, previous *Fixt
 		}
 		if stats.BlockReadBytes >= previousStats.BlockReadBytes {
 			stats.DiskReadRate = float64(stats.BlockReadBytes-previousStats.BlockReadBytes) / deltaSeconds
+			stats.diskReadRateUnknown = false
 		}
 		if stats.BlockWriteBytes >= previousStats.BlockWriteBytes {
 			stats.DiskWriteRate = float64(stats.BlockWriteBytes-previousStats.BlockWriteBytes) / deltaSeconds
+			stats.diskWriteRateUnknown = false
 		}
 	}
 }
@@ -2976,7 +2982,7 @@ func explicitDiskHealth(disk Disk) (string, bool) {
 
 func rpmFromDisk(disk Disk) int {
 	if disk.Rotational {
-		return 7200
+		return disk.RotationRate
 	}
 	return 0
 }

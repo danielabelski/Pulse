@@ -17,6 +17,19 @@
 
 ## Purpose
 
+### TrueNAS, Backup Server and Mail Gateway readings (1 January 2027)
+
+A disk temperature row without a value is absent, never its time column.
+A hot spare that is active in the same pool reads `INUSE`. Disk speed is the one
+TrueNAS reports, and absent when it reports none. Scan amounts are examined bytes
+and bytes to process, which TrueNAS names the other way round. App disk rates are
+absent until two readings can be compared, and a gap in native memory history is
+not full memory. A share without a reported dataset belongs to the deepest
+collected dataset that holds its path.
+
+`PMGMailCountPoint.Greylist` is omitted for live gateways, whose hourly spam
+count already includes it. `AssessPBSDatastore` never says 100% full below 100%.
+
 ### Guests on ignored nodes and the cost of a report (1 January 2027)
 
 A guest poll records which guests are on nodes the connection ignores. Their backups on shared storage are left out of the backup list, and the record is dropped with the connection. `AppendHostIdentities` returns hosts in the order of `GetHosts` with only the identity fields filled in, so an accepted report does not copy every other host's disks, sensors and guests. Callers must not change what it returns.

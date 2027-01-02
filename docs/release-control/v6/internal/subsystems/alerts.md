@@ -15,6 +15,14 @@
 
 ## Purpose
 
+### Alert wording matches what was measured (1 January 2027)
+
+Mail Gateway queue alerts count recipients, because one mail to many people is
+counted once for each, and give message age as a minimum, because the gateway
+reports age in buckets. Limits, levels and alert identities are unchanged.
+Quarantine growth alerts show the limit that applies after both the percentage
+and the minimum are met. A percentage below 100 is never rounded up to 100.
+
 ### Backups of guests on ignored Proxmox nodes (1 January 2027)
 
 `BackupInventoryScope.IgnoredPVEGuest` reports a guest on a node its connection ignores. Its backups on shared storage raise no backup-age or orphaned-backup alert. Backups of a guest that really was removed still do. Saved backup history is kept and counts again once the node is monitored.
