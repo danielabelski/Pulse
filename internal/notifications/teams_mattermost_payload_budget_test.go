@@ -157,6 +157,94 @@ func TestFitTeamsAdaptivePayloadSanitizesURLsAndByteLimit(t *testing.T) {
 		msgText := card["body"].([]any)[1].(map[string]any)["text"].(string)
 		require.True(t, strings.HasSuffix(msgText, webhookBudgetTruncationMarker))
 	})
+
+	t.Run("sanitizes nested Container, ColumnSet, and Action.ShowCard URLs and shrinks nested text", func(t *testing.T) {
+		nested, err := json.Marshal(map[string]any{
+			"type": "message",
+			"attachments": []map[string]any{{
+				"contentType": "application/vnd.microsoft.card.adaptive",
+				"content": map[string]any{
+					"type":    "AdaptiveCard",
+					"version": "1.4",
+					"body": []map[string]any{
+						{
+							"type": "Container",
+							"items": []map[string]any{
+								{"type": "TextBlock", "text": strings.Repeat("nested-container-detail ", 900)},
+								{"type": "ActionSet", "actions": []map[string]any{
+									{"type": "Action.OpenUrl", "title": "Empty", "url": ""},
+								}},
+							},
+						},
+						{
+							"type": "ColumnSet",
+							"columns": []map[string]any{{
+								"type": "Column",
+								"items": []map[string]any{
+									{"type": "FactSet", "facts": []map[string]any{
+										{"title": "Detail", "value": strings.Repeat("column-fact-", 1500)},
+									}},
+									{"type": "ActionSet", "actions": []map[string]any{
+										{"type": "Action.OpenUrl", "title": "Bad", "url": "javascript:alert(1)"},
+										{"type": "Action.OpenUrl", "title": "Good", "url": "https://pulse.example.test/ok"},
+									}},
+								},
+							}},
+						},
+					},
+					"actions": []map[string]any{{
+						"type":  "Action.ShowCard",
+						"title": "Details",
+						"card": map[string]any{
+							"type": "AdaptiveCard",
+							"body": []map[string]any{
+								{"type": "TextBlock", "text": strings.Repeat("showcard-body ", 800)},
+							},
+							"actions": []map[string]any{
+								{"type": "Action.OpenUrl", "title": "Invalid", "url": "   "},
+							},
+						},
+					}},
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.Greater(t, len(nested), teamsPayloadByteLimit)
+
+		got := fitTeamsAdaptivePayload(nested)
+		require.LessOrEqual(t, len(got), teamsPayloadByteLimit)
+		require.True(t, utf8.Valid(got))
+
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(got, &decoded))
+		card := decoded["attachments"].([]any)[0].(map[string]any)["content"].(map[string]any)
+		containerItems := card["body"].([]any)[0].(map[string]any)["items"].([]any)
+		require.Len(t, containerItems, 1, "ActionSet with zero valid actions must be dropped from Container.items")
+		colItems := card["body"].([]any)[1].(map[string]any)["columns"].([]any)[0].(map[string]any)["items"].([]any)
+		colActions := colItems[1].(map[string]any)["actions"].([]any)
+		require.Len(t, colActions, 1)
+		require.Equal(t, "https://pulse.example.test/ok", colActions[0].(map[string]any)["url"])
+		showCard := card["actions"].([]any)[0].(map[string]any)["card"].(map[string]any)
+		_, hasSubActions := showCard["actions"]
+		require.False(t, hasSubActions, "Action.ShowCard sub-card must drop invalid Action.OpenUrl")
+	})
+
+	t.Run("shrinkWebhookBodyStringsToByteLimit finishes second pass across many fields", func(t *testing.T) {
+		facts := make([]any, 0, 12)
+		for i := range 12 {
+			facts = append(facts, map[string]any{
+				"name":  fmt.Sprintf("F%02d", i),
+				"value": strings.Repeat("🔥", 100),
+			})
+		}
+		body := map[string]any{"sections": []any{map[string]any{"facts": facts}}}
+		const tightLimit = 900
+		shrinkWebhookBodyStringsToByteLimit(body, collectTeamsMessageCardStringFields(body), tightLimit)
+		encoded, ok := encodeWebhookJSONBody(body)
+		require.True(t, ok)
+		require.LessOrEqual(t, len(encoded), tightLimit)
+		require.True(t, utf8.Valid(encoded))
+	})
 }
 
 func TestFitMattermostAndGotifyPayloads(t *testing.T) {
@@ -166,16 +254,30 @@ func TestFitMattermostAndGotifyPayloads(t *testing.T) {
 		valid := []byte(`{"username":"Pulse Monitoring","text":"CPU high on pve1"}`)
 		require.Equal(t, valid, fitMattermostPayload(valid))
 
+		validFieldAtt := []byte(`{"attachments":[{"fields":[{"title":"Node","value":"pve1"}]}]}`)
+		require.Equal(t, validFieldAtt, fitMattermostPayload(validFieldAtt))
+
 		blank := []byte(`{"username":"Pulse Monitoring","text":"  "}`)
 		var decoded map[string]any
 		require.NoError(t, json.Unmarshal(fitMattermostPayload(blank), &decoded))
 		require.Equal(t, teamsDefaultSummary, decoded["text"])
+
+		emptyAtt := []byte(`{"username":"Pulse Monitoring","text":"  ","attachments":[{"text":"  ","fallback":""}]}`)
+		var decodedEmptyAtt map[string]any
+		require.NoError(t, json.Unmarshal(fitMattermostPayload(emptyAtt), &decodedEmptyAtt))
+		require.Equal(t, teamsDefaultSummary, decodedEmptyAtt["text"])
 
 		huge, err := json.Marshal(map[string]any{
 			"text": strings.Repeat("警告", 10000),
 			"attachments": []map[string]any{{
 				"text":     strings.Repeat("b", 20000),
 				"fallback": strings.Repeat("c", 20000),
+				"pretext":  strings.Repeat("d", 20000),
+				"title":    strings.Repeat("e", 20000),
+				"fields": []map[string]any{{
+					"title": strings.Repeat("f", 20000),
+					"value": strings.Repeat("g", 20000),
+				}},
 			}},
 		})
 		require.NoError(t, err)
@@ -185,8 +287,12 @@ func TestFitMattermostAndGotifyPayloads(t *testing.T) {
 		require.NoError(t, json.Unmarshal(fitted, &out))
 		require.LessOrEqual(t, utf8.RuneCountInString(out["text"].(string)), mattermostTextRuneLimit)
 		att := out["attachments"].([]any)[0].(map[string]any)
-		require.LessOrEqual(t, utf8.RuneCountInString(att["text"].(string)), mattermostTextRuneLimit)
-		require.LessOrEqual(t, utf8.RuneCountInString(att["fallback"].(string)), mattermostTextRuneLimit)
+		for _, k := range []string{"text", "fallback", "pretext", "title"} {
+			require.LessOrEqual(t, utf8.RuneCountInString(att[k].(string)), mattermostTextRuneLimit, "attachment.%s", k)
+		}
+		field := att["fields"].([]any)[0].(map[string]any)
+		require.LessOrEqual(t, utf8.RuneCountInString(field["title"].(string)), mattermostTextRuneLimit)
+		require.LessOrEqual(t, utf8.RuneCountInString(field["value"].(string)), mattermostTextRuneLimit)
 	})
 
 	t.Run("Gotify leaves valid payload unchanged and supplies non-empty message fallback", func(t *testing.T) {

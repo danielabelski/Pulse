@@ -93,74 +93,25 @@ func fitTeamsJSONPayload(payload []byte, sanitize func(map[string]any) bool, shr
 }
 
 func sanitizeTeamsMessageCard(body map[string]any) bool {
-	changed := false
-
-	if rawActions, exists := body["potentialAction"]; exists {
-		if actions, ok := rawActions.([]any); ok {
-			kept := make([]any, 0, len(actions))
-			actionsChanged := false
-			for _, rawAction := range actions {
-				actionObj, ok := rawAction.(map[string]any)
-				if !ok {
-					kept = append(kept, rawAction)
-					continue
-				}
-				actionType, _ := actionObj["@type"].(string)
-				if !strings.EqualFold(actionType, "OpenUri") {
-					kept = append(kept, actionObj)
-					continue
-				}
-				rawTargets, hasTargets := actionObj["targets"]
-				targets, ok := rawTargets.([]any)
-				if !hasTargets || !ok {
-					actionsChanged = true
-					continue
-				}
-				validTargets := make([]any, 0, len(targets))
-				targetsChanged := false
-				for _, rawTarget := range targets {
-					targetObj, ok := rawTarget.(map[string]any)
-					if !ok {
-						targetsChanged = true
-						continue
-					}
-					uri, ok := targetObj["uri"].(string)
-					if !ok || !isValidPagerDutyHTTPURL(uri) {
-						targetsChanged = true
-						continue
-					}
-					validTargets = append(validTargets, targetObj)
-				}
-				if len(validTargets) == 0 {
-					actionsChanged = true
-					continue
-				}
-				if targetsChanged {
-					actionObj["targets"] = validTargets
-					actionsChanged = true
-				}
-				kept = append(kept, actionObj)
-			}
-			if len(kept) == 0 {
-				delete(body, "potentialAction")
-				changed = true
-			} else if actionsChanged {
-				body["potentialAction"] = kept
-				changed = true
-			}
-		} else if rawActions == nil {
-			delete(body, "potentialAction")
+	_, changed := fitWebhookObjectListKey(body, "potentialAction", 0, false, true, func(actionObj map[string]any) (bool, bool) {
+		if actionType, _ := actionObj["@type"].(string); !strings.EqualFold(actionType, "OpenUri") {
+			return true, false
+		}
+		if _, ok := actionObj["targets"].([]any); !ok {
+			return false, true
+		}
+		nonEmpty, targetsChanged := fitWebhookObjectListKey(actionObj, "targets", 0, true, true, func(target map[string]any) (bool, bool) {
+			uri, ok := target["uri"].(string)
+			return ok && isValidPagerDutyHTTPURL(uri), false
+		})
+		return nonEmpty, targetsChanged
+	})
+	if summary, _ := body["summary"].(string); strings.TrimSpace(summary) == "" {
+		if text, _ := body["text"].(string); strings.TrimSpace(text) == "" {
+			body["summary"] = teamsDefaultSummary
 			changed = true
 		}
 	}
-
-	summary, _ := body["summary"].(string)
-	text, _ := body["text"].(string)
-	if strings.TrimSpace(summary) == "" && strings.TrimSpace(text) == "" {
-		body["summary"] = teamsDefaultSummary
-		changed = true
-	}
-
 	return changed
 }
 
@@ -283,85 +234,99 @@ func collectAdaptiveCardObjects(body map[string]any) []map[string]any {
 	return cards
 }
 
-func sanitizeTeamsAdaptiveBody(body map[string]any) bool {
+const maxAdaptiveCardWalkDepth = 8
+
+func walkAdaptiveCard(card map[string]any, depth int, sanitize bool, visit func(map[string]any)) bool {
+	if depth > maxAdaptiveCardWalkDepth {
+		return false
+	}
 	changed := false
-	for _, card := range collectAdaptiveCardObjects(body) {
-		if sanitizeAdaptiveCardActions(card) {
-			changed = true
+	if sanitize {
+		changed = sanitizeAdaptiveCardActions(card)
+	}
+	var walkElements func(container map[string]any, key string, d int)
+	var walkShowCards func(container map[string]any, d int)
+	walkShowCards = func(container map[string]any, d int) {
+		if d > maxAdaptiveCardWalkDepth {
+			return
 		}
-		if elements, ok := card["body"].([]any); ok {
-			for _, rawEl := range elements {
-				el, ok := rawEl.(map[string]any)
-				if !ok {
-					continue
-				}
-				if elType, _ := el["type"].(string); strings.EqualFold(elType, "ActionSet") {
-					if sanitizeAdaptiveCardActions(el) {
-						changed = true
+		actions, _ := container["actions"].([]any)
+		for _, rawAction := range actions {
+			if actionObj, ok := rawAction.(map[string]any); ok {
+				if t, _ := actionObj["type"].(string); strings.EqualFold(t, "Action.ShowCard") {
+					if subCard, ok := actionObj["card"].(map[string]any); ok {
+						changed = walkAdaptiveCard(subCard, d+1, sanitize, visit) || changed
 					}
 				}
 			}
 		}
 	}
+	walkElements = func(container map[string]any, key string, d int) {
+		if d > maxAdaptiveCardWalkDepth {
+			return
+		}
+		if !sanitize {
+			elems, _ := container[key].([]any)
+			for _, raw := range elems {
+				if el, ok := raw.(map[string]any); ok {
+					visit(el)
+					walkShowCards(el, d+1)
+					walkElements(el, "items", d+1)
+					walkElements(el, "columns", d+1)
+				}
+			}
+			return
+		}
+		_, c := fitWebhookObjectListKey(container, key, 0, false, false, func(el map[string]any) (bool, bool) {
+			elChanged := false
+			if t, _ := el["type"].(string); strings.EqualFold(t, "ActionSet") {
+				elChanged = sanitizeAdaptiveCardActions(el)
+				if _, hasActions := el["actions"]; !hasActions {
+					return false, true
+				}
+			}
+			before := changed
+			changed = false
+			walkShowCards(el, d+1)
+			walkElements(el, "items", d+1)
+			walkElements(el, "columns", d+1)
+			elChanged = elChanged || changed
+			changed = before || elChanged
+			return true, elChanged
+		})
+		changed = changed || c
+	}
+	walkElements(card, "body", depth+1)
+	walkShowCards(card, depth+1)
+	return changed
+}
+
+func sanitizeTeamsAdaptiveBody(body map[string]any) bool {
+	changed := false
+	for _, card := range collectAdaptiveCardObjects(body) {
+		changed = walkAdaptiveCard(card, 0, true, nil) || changed
+	}
 	return changed
 }
 
 func sanitizeAdaptiveCardActions(container map[string]any) bool {
-	rawActions, exists := container["actions"]
-	if !exists {
-		return false
-	}
-	actions, ok := rawActions.([]any)
-	if !ok {
-		if rawActions == nil {
-			delete(container, "actions")
-			return true
+	_, changed := fitWebhookObjectListKey(container, "actions", 0, false, true, func(actionObj map[string]any) (bool, bool) {
+		if t, _ := actionObj["type"].(string); strings.EqualFold(t, "Action.OpenUrl") {
+			rawURL, ok := actionObj["url"].(string)
+			return ok && isValidPagerDutyHTTPURL(rawURL), false
 		}
-		return false
-	}
-
-	kept := make([]any, 0, len(actions))
-	actionsChanged := false
-	for _, rawAction := range actions {
-		actionObj, ok := rawAction.(map[string]any)
-		if !ok {
-			kept = append(kept, rawAction)
-			continue
-		}
-		actionType, _ := actionObj["type"].(string)
-		if !strings.EqualFold(actionType, "Action.OpenUrl") {
-			kept = append(kept, actionObj)
-			continue
-		}
-		rawURL, ok := actionObj["url"].(string)
-		if !ok || !isValidPagerDutyHTTPURL(rawURL) {
-			actionsChanged = true
-			continue
-		}
-		kept = append(kept, actionObj)
-	}
-	if len(kept) == 0 {
-		delete(container, "actions")
-		return true
-	}
-	if actionsChanged {
-		container["actions"] = kept
-		return true
-	}
-	return false
+		return true, false
+	})
+	return changed
 }
 
 func collectTeamsAdaptiveStringFields(body map[string]any) []webhookStringFieldRef {
 	var refs []webhookStringFieldRef
 	for _, card := range collectAdaptiveCardObjects(body) {
-		if elements, ok := card["body"].([]any); ok {
-			for _, rawEl := range elements {
-				if el, ok := rawEl.(map[string]any); ok {
-					refs = appendWebhookStringRef(refs, el, "text")
-					refs = appendWebhookFactValueRefs(refs, el)
-				}
-			}
-		}
+		walkAdaptiveCard(card, 0, false, func(el map[string]any) {
+			refs = appendWebhookStringRef(refs, el, "text")
+			refs = appendWebhookFactValueRefs(refs, el)
+		})
 	}
 	return refs
 }
@@ -383,17 +348,15 @@ func shrinkTeamsAdaptiveToByteLimit(body map[string]any, limit int) {
 // body using exact binary search on the longest field until the encoded JSON
 // fits within limit bytes (or no shrinkable text remains).
 func shrinkWebhookBodyStringsToByteLimit(body map[string]any, fields []webhookStringFieldRef, limit int) {
-	for range len(fields) + 4 {
+	for range 2*len(fields) + 4 {
 		encoded, ok := encodeWebhookJSONBody(body)
 		if !ok || len(encoded) <= limit {
 			return
 		}
-		bestIdx := -1
-		bestRunes := 0
+		bestIdx, bestRunes := -1, 0
 		for i, ref := range fields {
 			if n := utf8.RuneCountInString(ref.get()); n > bestRunes {
-				bestRunes = n
-				bestIdx = i
+				bestRunes, bestIdx = n, i
 			}
 		}
 		if bestIdx < 0 || bestRunes <= 1 {
@@ -402,8 +365,6 @@ func shrinkWebhookBodyStringsToByteLimit(body map[string]any, fields []webhookSt
 		ref := fields[bestIdx]
 		original := ref.get()
 
-		// Check whether truncating this single field can bring the whole body
-		// under limit; if so, binary search for the longest prefix that fits.
 		ref.set(webhookBudgetTruncationMarker)
 		minEncoded, ok := encodeWebhookJSONBody(body)
 		if !ok {
@@ -411,9 +372,6 @@ func shrinkWebhookBodyStringsToByteLimit(body map[string]any, fields []webhookSt
 			return
 		}
 		if len(minEncoded) > limit {
-			// Even at minimum length this field alone wasn't enough; keep it
-			// short (e.g. 64 runes if it was huge, or marker if tiny) and
-			// continue shrinking the next largest field.
 			if bestRunes > 64 {
 				cut, _ := truncateWebhookText(original, 64, webhookBudgetTruncationMarker)
 				ref.set(cut)
@@ -421,8 +379,7 @@ func shrinkWebhookBodyStringsToByteLimit(body map[string]any, fields []webhookSt
 			continue
 		}
 
-		lo, hi := 1, bestRunes
-		bestFit := webhookBudgetTruncationMarker
+		lo, hi, bestFit := 1, bestRunes, webhookBudgetTruncationMarker
 		for lo <= hi {
 			mid := lo + (hi-lo)/2
 			candidate, _ := truncateWebhookText(original, mid, webhookBudgetTruncationMarker)
@@ -433,8 +390,7 @@ func shrinkWebhookBodyStringsToByteLimit(body map[string]any, fields []webhookSt
 				return
 			}
 			if len(trial) <= limit {
-				bestFit = candidate
-				lo = mid + 1
+				bestFit, lo = candidate, mid+1
 			} else {
 				hi = mid - 1
 			}
@@ -446,60 +402,53 @@ func shrinkWebhookBodyStringsToByteLimit(body map[string]any, fields []webhookSt
 
 // fitMattermostPayload returns a rendered Mattermost incoming webhook JSON body
 // within Mattermost's 16,383-rune post limit (model.POST_MESSAGE_MAX_RUNES_V2)
-// and with non-empty text when no attachments are present. A JSON body that
-// already qualifies, or a non-object body, is returned unchanged byte for byte.
+// and with non-empty text when no renderable attachments are present. A JSON
+// body that already qualifies, or a non-object body, is returned unchanged byte
+// for byte.
 func fitMattermostPayload(payload []byte) []byte {
 	body, ok := decodeWebhookJSONBody(payload)
 	if !ok {
 		return payload
 	}
-
-	changed := false
-
-	if text, ok := body["text"].(string); ok {
-		if cut, truncated := truncateWebhookText(text, mattermostTextRuneLimit, webhookBudgetTruncationMarker); truncated {
-			body["text"] = cut
-			changed = true
+	changed := fitWebhookStringField(body, "text", mattermostTextRuneLimit)
+	hasRenderable := false
+	fitKeys := func(obj map[string]any, keys ...string) {
+		for _, k := range keys {
+			changed = fitWebhookStringField(obj, k, mattermostTextRuneLimit) || changed
+			if val, _ := obj[k].(string); strings.TrimSpace(val) != "" {
+				hasRenderable = true
+			}
 		}
 	}
-
-	hasAttachments := false
-	if rawAttachments, exists := body["attachments"]; exists {
-		if attachments, ok := rawAttachments.([]any); ok && len(attachments) > 0 {
-			hasAttachments = true
-			for _, rawAtt := range attachments {
-				att, ok := rawAtt.(map[string]any)
-				if !ok {
-					continue
-				}
-				for _, field := range []string{"text", "fallback"} {
-					if val, ok := att[field].(string); ok {
-						if cut, truncated := truncateWebhookText(val, mattermostTextRuneLimit, webhookBudgetTruncationMarker); truncated {
-							att[field] = cut
-							changed = true
-						}
+	if attachments, ok := body["attachments"].([]any); ok {
+		for _, rawAtt := range attachments {
+			att, ok := rawAtt.(map[string]any)
+			if !ok {
+				continue
+			}
+			fitKeys(att, "text", "fallback", "pretext", "title")
+			if fields, ok := att["fields"].([]any); ok {
+				for _, rawField := range fields {
+					if f, ok := rawField.(map[string]any); ok {
+						fitKeys(f, "title", "value")
 					}
 				}
 			}
 		}
 	}
-
-	if !hasAttachments {
-		text, _ := body["text"].(string)
-		if strings.TrimSpace(text) == "" {
+	if !hasRenderable {
+		if text, _ := body["text"].(string); strings.TrimSpace(text) == "" {
 			body["text"] = teamsDefaultSummary
 			changed = true
 		}
 	}
-
 	if !changed {
 		return payload
 	}
-	encoded, ok := encodeWebhookJSONBody(body)
-	if !ok {
-		return payload
+	if encoded, ok := encodeWebhookJSONBody(body); ok {
+		return encoded
 	}
-	return encoded
+	return payload
 }
 
 // fitGotifyPayload ensures a Gotify JSON body always carries a non-empty
@@ -512,23 +461,18 @@ func fitGotifyPayload(payload []byte) []byte {
 	if !ok {
 		return payload
 	}
-
-	msg, ok := body["message"].(string)
-	if ok && strings.TrimSpace(msg) != "" {
+	if msg, ok := body["message"].(string); ok && strings.TrimSpace(msg) != "" {
 		return payload
 	}
-
 	fallback := gotifyDefaultMessage
 	if title, ok := body["title"].(string); ok && strings.TrimSpace(title) != "" {
 		fallback = strings.TrimSpace(title)
 	}
 	body["message"] = fallback
-
-	encoded, ok := encodeWebhookJSONBody(body)
-	if !ok {
-		return payload
+	if encoded, ok := encodeWebhookJSONBody(body); ok {
+		return encoded
 	}
-	return encoded
+	return payload
 }
 
 // connectWiseSummaryLimit is the longest ticket summary ConnectWise accepts.
@@ -539,19 +483,95 @@ const connectWiseSummaryLimit = 100
 // body with a shorter summary is returned unchanged byte for byte.
 func fitConnectWisePayload(payload []byte) []byte {
 	body, ok := decodeWebhookJSONBody(payload)
-	if !ok {
+	if !ok || !fitWebhookStringField(body, "summary", connectWiseSummaryLimit) {
 		return payload
 	}
-	summary, _ := body["summary"].(string)
-	cut, truncated := truncateWebhookText(summary, connectWiseSummaryLimit, webhookBudgetTruncationMarker)
-	if !truncated {
-		return payload
-	}
-	body["summary"] = cut
 	if encoded, ok := encodeWebhookJSONBody(body); ok {
 		return encoded
 	}
 	return payload
+}
+
+func fitWebhookStringField(obj map[string]any, key string, limit int) bool {
+	text, ok := obj[key].(string)
+	if !ok {
+		return false
+	}
+	cut, truncated := truncateWebhookText(text, limit, webhookBudgetTruncationMarker)
+	if truncated {
+		obj[key] = cut
+	}
+	return truncated
+}
+
+func fitWebhookOptionalHTTPURL(obj map[string]any, key string) bool {
+	raw, exists := obj[key]
+	if !exists {
+		return false
+	}
+	if s, ok := raw.(string); !ok || !isValidPagerDutyHTTPURL(s) {
+		delete(obj, key)
+		return true
+	}
+	return false
+}
+
+func fitWebhookObjectList(items []any, maxItems int, dropNonMap bool, fit func(map[string]any) (bool, bool)) ([]any, bool) {
+	kept, changed := make([]any, 0, len(items)), false
+	for _, raw := range items {
+		obj, ok := raw.(map[string]any)
+		if !ok {
+			if dropNonMap {
+				changed = true
+			} else {
+				kept = append(kept, raw)
+			}
+			continue
+		}
+		keep, itemChanged := fit(obj)
+		changed = changed || itemChanged || !keep
+		if keep {
+			kept = append(kept, obj)
+		}
+	}
+	if maxItems > 0 && len(kept) > maxItems {
+		kept, changed = kept[:maxItems], true
+	}
+	return kept, changed
+}
+
+func fitWebhookObjectListKey(container map[string]any, key string, maxItems int, dropNonMap, deleteEmpty bool, fit func(map[string]any) (bool, bool)) (bool, bool) {
+	raw, exists := container[key]
+	if !exists {
+		return false, false
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		if raw == nil {
+			delete(container, key)
+			return false, true
+		}
+		return false, false
+	}
+	if len(items) == 0 {
+		if deleteEmpty {
+			delete(container, key)
+			return false, true
+		}
+		return false, false
+	}
+	kept, changed := fitWebhookObjectList(items, maxItems, dropNonMap, fit)
+	if len(kept) == 0 {
+		if deleteEmpty || changed {
+			delete(container, key)
+			return false, true
+		}
+		return false, false
+	}
+	if changed {
+		container[key] = kept
+	}
+	return true, changed
 }
 
 func decodeWebhookJSONBody(payload []byte) (map[string]any, bool) {

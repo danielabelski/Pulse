@@ -58,26 +58,24 @@ func fitDiscordPayload(payload []byte) []byte {
 		return payload
 	}
 
-	changed := fitDiscordStringKey(message, "username", discordUsernameLimit)
-	if fitDiscordStringKey(message, "content", discordContentLimit) {
-		changed = true
-	}
+	changed := fitWebhookStringField(message, "username", discordUsernameLimit)
+	changed = fitWebhookStringField(message, "content", discordContentLimit) || changed
 
-	if embeds, ok := message["embeds"].([]any); ok {
-		if len(embeds) > discordEmbedsLimit {
-			embeds = embeds[:discordEmbedsLimit]
-			message["embeds"] = embeds
-			changed = true
-		}
-		for _, raw := range embeds {
-			if embed, ok := raw.(map[string]any); ok && fitDiscordEmbed(embed) {
+	hasEmbeds, embedsChanged := fitWebhookObjectListKey(message, "embeds", discordEmbedsLimit, false, false, func(embed map[string]any) (bool, bool) {
+		c := fitDiscordEmbed(embed)
+		return isDiscordEmbedRenderable(embed), c
+	})
+	changed = embedsChanged || changed
+	if hasEmbeds {
+		if embeds, ok := message["embeds"].([]any); ok {
+			if fitted, ok := fitDiscordMessageEmbedText(embeds); ok {
+				message["embeds"] = fitted
 				changed = true
 			}
 		}
-		if fitted, ok := fitDiscordMessageEmbedText(embeds); ok {
-			message["embeds"] = fitted
-			changed = true
-		}
+	} else if content, _ := message["content"].(string); strings.TrimSpace(content) == "" {
+		message["content"] = teamsDefaultSummary
+		changed = true
 	}
 
 	if !changed {
@@ -90,54 +88,30 @@ func fitDiscordPayload(payload []byte) []byte {
 }
 
 func fitDiscordEmbed(embed map[string]any) bool {
-	changed := fitDiscordStringKey(embed, "title", discordEmbedTitleLimit)
-	if fitDiscordStringKey(embed, "description", discordEmbedDescriptionLimit) {
-		changed = true
-	}
-	if fitDiscordLabeledSubObject(embed, "footer", "text", discordFooterTextLimit) {
-		changed = true
-	}
-	if fitDiscordLabeledSubObject(embed, "author", "name", discordAuthorNameLimit) {
-		changed = true
-	}
-	if fitWebhookRFC3339Timestamp(embed, "timestamp") {
-		changed = true
-	}
-
-	fields, ok := embed["fields"].([]any)
-	if !ok {
-		return changed
-	}
-	kept := make([]any, 0, len(fields))
-	for _, raw := range fields {
-		field, ok := raw.(map[string]any)
-		if !ok {
-			kept = append(kept, raw)
-			continue
-		}
+	changed := fitWebhookStringField(embed, "title", discordEmbedTitleLimit)
+	changed = fitWebhookStringField(embed, "description", discordEmbedDescriptionLimit) || changed
+	changed = fitWebhookOptionalHTTPURL(embed, "url") || changed
+	changed = fitDiscordSubObject(embed, "footer", "text", discordFooterTextLimit, "icon_url") || changed
+	changed = fitDiscordSubObject(embed, "author", "name", discordAuthorNameLimit, "url", "icon_url") || changed
+	changed = fitDiscordSubObject(embed, "thumbnail", "url", 0) || changed
+	changed = fitDiscordSubObject(embed, "image", "url", 0) || changed
+	changed = fitWebhookRFC3339Timestamp(embed, "timestamp") || changed
+	_, fieldsChanged := fitWebhookObjectListKey(embed, "fields", discordEmbedFieldsLimit, false, false, func(field map[string]any) (bool, bool) {
 		if discordFieldTextEmpty(field["name"]) || discordFieldTextEmpty(field["value"]) {
-			changed = true
-			continue
+			return false, true
 		}
-		if fitDiscordStringKey(field, "name", discordFieldNameLimit) {
-			changed = true
-		}
-		if fitDiscordStringKey(field, "value", discordFieldValueLimit) {
-			changed = true
-		}
-		kept = append(kept, field)
-	}
-	if len(kept) > discordEmbedFieldsLimit {
-		kept = kept[:discordEmbedFieldsLimit]
-		changed = true
-	}
-	if len(kept) != len(fields) {
-		embed["fields"] = kept
-	}
-	return changed
+		c := fitWebhookStringField(field, "name", discordFieldNameLimit)
+		c = fitWebhookStringField(field, "value", discordFieldValueLimit) || c
+		return true, c
+	})
+	return fieldsChanged || changed
 }
 
-func fitDiscordLabeledSubObject(embed map[string]any, key, labelKey string, limit int) bool {
+// fitDiscordSubObject validates an embed sub-object (footer, author, thumbnail,
+// or image). When limit == 0, requiredKey must be a valid HTTP(S) URL; when
+// limit > 0, requiredKey must be a non-empty text field bounded to limit runes
+// and optional urlKeys must be valid HTTP(S) URLs if present.
+func fitDiscordSubObject(embed map[string]any, key, requiredKey string, limit int, urlKeys ...string) bool {
 	raw, exists := embed[key]
 	if !exists {
 		return false
@@ -150,11 +124,39 @@ func fitDiscordLabeledSubObject(embed map[string]any, key, labelKey string, limi
 		}
 		return false
 	}
-	if discordFieldTextEmpty(obj[labelKey]) {
+	if limit == 0 {
+		if u, ok := obj[requiredKey].(string); !ok || !isValidPagerDutyHTTPURL(u) {
+			delete(embed, key)
+			return true
+		}
+		return false
+	}
+	if discordFieldTextEmpty(obj[requiredKey]) {
 		delete(embed, key)
 		return true
 	}
-	return fitDiscordStringKey(obj, labelKey, limit)
+	changed := fitWebhookStringField(obj, requiredKey, limit)
+	for _, urlKey := range urlKeys {
+		changed = fitWebhookOptionalHTTPURL(obj, urlKey) || changed
+	}
+	return changed
+}
+
+func isDiscordEmbedRenderable(embed map[string]any) bool {
+	for _, key := range []string{"title", "description"} {
+		if v, exists := embed[key]; exists && !discordFieldTextEmpty(v) {
+			return true
+		}
+	}
+	if fields, ok := embed["fields"].([]any); ok && len(fields) > 0 {
+		return true
+	}
+	for _, key := range []string{"footer", "author", "image", "thumbnail"} {
+		if _, exists := embed[key]; exists {
+			return true
+		}
+	}
+	return false
 }
 
 // discordFieldTextEmpty reports a field name or value that Discord rejects as
@@ -249,16 +251,4 @@ func discordEmbedTextLength(embeds []any) int {
 func discordTextLength(value any) int {
 	text, _ := value.(string)
 	return utf8.RuneCountInString(text)
-}
-
-func fitDiscordStringKey(object map[string]any, key string, limit int) bool {
-	text, ok := object[key].(string)
-	if !ok {
-		return false
-	}
-	cut, truncated := truncateWebhookText(text, limit, webhookBudgetTruncationMarker)
-	if truncated {
-		object[key] = cut
-	}
-	return truncated
 }

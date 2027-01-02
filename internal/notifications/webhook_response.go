@@ -31,11 +31,19 @@ func webhookRetryMinimum(service string) time.Duration {
 }
 
 func parseNotificationRetryAfterSeconds(raw string) (time.Duration, bool) {
+	secs, ok := parsePositiveFiniteFloat(raw)
+	if !ok {
+		return 0, false
+	}
+	return clampNotificationRetryAfter(secs), true
+}
+
+func parsePositiveFiniteFloat(raw string) (float64, bool) {
 	secs, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
 		return 0, false
 	}
-	return clampNotificationRetryAfter(secs), true
+	return secs, true
 }
 
 func clampNotificationRetryAfter(secs float64) time.Duration {
@@ -48,15 +56,32 @@ func clampNotificationRetryAfter(secs float64) time.Duration {
 // parseNotificationRetryAfterEpoch converts a Unix-epoch reset header (used by
 // ntfy, Discord, and common reverse proxies on HTTP 429) into a bounded delay.
 func parseNotificationRetryAfterEpoch(raw string, now time.Time) (time.Duration, bool) {
-	secs, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 1e9 {
+	secs, ok := parsePositiveFiniteFloat(raw)
+	if !ok || secs < 1e9 {
 		return 0, false
 	}
-	delay := secs - float64(now.UnixNano())/1e9
+	return clampEpochRetryAfter(secs, now)
+}
+
+func clampEpochRetryAfter(epochSecs float64, now time.Time) (time.Duration, bool) {
+	delay := epochSecs - float64(now.UnixNano())/1e9
 	if delay <= 0 {
 		return 0, false
 	}
 	return clampNotificationRetryAfter(delay), true
+}
+
+// parseNotificationRateLimitReset parses RateLimit-Reset as delta seconds per
+// IETF draft, or as a Unix timestamp when the value is epoch-scale (>= 1e9).
+func parseNotificationRateLimitReset(raw string, now time.Time) (time.Duration, bool) {
+	secs, ok := parsePositiveFiniteFloat(raw)
+	if !ok {
+		return 0, false
+	}
+	if secs >= 1e9 {
+		return clampEpochRetryAfter(secs, now)
+	}
+	return clampNotificationRetryAfter(secs), true
 }
 
 // parseNotificationRetryAfter parses bounded retry-delay headers from HTTP
@@ -80,7 +105,7 @@ func parseNotificationRetryAfter(headers http.Header, statusCode int, now time.T
 		if delay, ok := parseNotificationRetryAfterSeconds(headers.Get("X-RateLimit-Reset-After")); ok {
 			return delay, true
 		}
-		if delay, ok := parseNotificationRetryAfterSeconds(headers.Get("RateLimit-Reset")); ok {
+		if delay, ok := parseNotificationRateLimitReset(headers.Get("RateLimit-Reset"), now); ok {
 			return delay, true
 		}
 		if delay, ok := parseNotificationRetryAfterEpoch(headers.Get("X-RateLimit-Reset"), now); ok {
