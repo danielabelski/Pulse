@@ -395,6 +395,17 @@ func (s *GuestMetadataStore) ensureLoadedLocked() error {
 	return nil
 }
 
+// LoadError reports why the saved file cannot be loaded, reading it again in
+// case the cause is gone. The store is empty while it is not nil.
+func (s *GuestMetadataStore) LoadError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr == nil {
+		return nil
+	}
+	return s.loadLocked()
+}
+
 func (s *GuestMetadataStore) loadLocked() error {
 	s.loadErr, s.damaged = nil, false
 	filePath := filepath.Join(s.dataPath, "guest_metadata.json")

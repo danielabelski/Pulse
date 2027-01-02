@@ -590,7 +590,45 @@ func (c *ConfigPersistence) writeConfigFileLocked(path string, data []byte, perm
 		return nil
 	}
 
+	if err := c.keepUnreadableConfigLocked(path); err != nil {
+		return err
+	}
 	return writeConfigFileAtomic(c.fs, path, data, perm)
+}
+
+// keepUnreadableConfigLocked protects a settings file that Pulse could not
+// load. The server runs on without those settings, so this save holds only what
+// was entered since. A file that cannot be read at all, as after a restore that
+// left it owned by root, is not replaced; one that is damaged or sealed with
+// another key is copied to *.corrupt-* first. Assistant and Patrol records
+// (ai_*.json) keep saving from memory and set damaged files aside when they
+// load. Caller must hold c.mu.
+func (c *ConfigPersistence) keepUnreadableConfigLocked(path string) error {
+	name := filepath.Base(path)
+	if ext := filepath.Ext(name); ext != ".enc" && ext != ".json" || strings.HasPrefix(name, "ai_") {
+		return nil
+	}
+	saved, err := c.fs.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("%s was not replaced because the saved settings in it cannot be read: %w", path, err)
+	}
+	if len(saved) == 0 || json.Valid(saved) {
+		return nil
+	}
+	if c.crypto != nil {
+		if plain, err := c.crypto.Decrypt(saved); err == nil && json.Valid(plain) {
+			return nil
+		}
+	}
+	kept := path + ".corrupt-" + time.Now().UTC().Format("20060102-150405")
+	if err := c.writeConfigBackupLocked(kept, saved, 0600); err != nil {
+		return fmt.Errorf("keep unreadable config file %s: %w", path, err)
+	}
+	log.Error().Str("file", path).Str("keptAs", kept).Msg("Saved settings could not be read; kept a copy before replacing them")
+	return nil
 }
 
 // writeConfigFileDurableLocked writes a config file durably (fsync file +
@@ -4972,6 +5010,14 @@ func loadHistoryData[T any](
 		log.Error().Err(err).Str("file", filePath).Msgf("Failed to parse %s file", logLabel)
 		if len(strictDecode) > 0 && strictDecode[0] {
 			return nil, fmt.Errorf("parse %s: %w", logLabel, err)
+		}
+		// Savers rewrite the file from what this returns, so keep the history
+		// it still holds: the original encryption key may yet read it. A
+		// read-only load passes no rewrite and leaves the file where it is.
+		if rewrite != nil {
+			if preserveErr := preserveCorruptFile(fs, filePath); preserveErr != nil {
+				return nil, fmt.Errorf("preserve unparseable %s file %s: %w", logLabel, filePath, preserveErr)
+			}
 		}
 		return emptyDataFactory(), nil
 	}
