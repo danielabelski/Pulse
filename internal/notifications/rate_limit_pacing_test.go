@@ -878,3 +878,45 @@ func TestPushoverInterruptedRetryInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestDestinationRateLimitPersistsCeilingAndClampsClockJump(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	q, err := NewNotificationQueue(dir)
+	require.NoError(t, err)
+
+	now := time.Now().Truncate(time.Second)
+	subSecondUntil := now.Add(10*time.Second + 400*time.Millisecond)
+	require.NoError(t, q.noteDestinationRateLimit("dest-subsecond", subSecondUntil))
+	subHash := rateLimitFor("dest-subsecond")
+	var storedSub int64
+	require.NoError(t, q.db.QueryRow(`SELECT retry_at FROM notification_rate_limits WHERE destination_hash = ?`, subHash[:]).Scan(&storedSub))
+	require.Equal(t, now.Add(11*time.Second).Unix(), storedSub, "sub-second cooldown must round up rather than truncate early")
+
+	require.NoError(t, q.noteDestinationRateLimit("dest-oversized", time.Now().Add(2*time.Hour)))
+	overHash := rateLimitFor("dest-oversized")
+	var storedOver int64
+	require.NoError(t, q.db.QueryRow(`SELECT retry_at FROM notification_rate_limits WHERE destination_hash = ?`, overHash[:]).Scan(&storedOver))
+	require.LessOrEqual(t, storedOver, queueDeadline(time.Now().Add(maxNotificationRetryAfter)).Unix()+1)
+
+	// Simulate a pre-NTP clock jump that left a year-ahead retry_at in SQLite.
+	jumpHash := rateLimitFor("dest-clock-jump")
+	farFuture := time.Now().Add(365 * 24 * time.Hour).Unix()
+	_, err = q.db.Exec(`INSERT INTO notification_rate_limits (destination_hash, retry_at) VALUES (?, ?)`, jumpHash[:], farFuture)
+	require.NoError(t, err)
+	require.NoError(t, q.Stop())
+
+	reopened, err := NewNotificationQueue(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reopened.Stop()) }()
+
+	maxAllowed := queueDeadline(time.Now().Add(maxNotificationRetryAfter)).Unix() + 1
+	var clampedDB int64
+	require.NoError(t, reopened.db.QueryRow(`SELECT retry_at FROM notification_rate_limits WHERE destination_hash = ?`, jumpHash[:]).Scan(&clampedDB))
+	require.LessOrEqual(t, clampedDB, maxAllowed, "restored rate limit must clamp clock-jump deadlines in SQLite")
+	reopened.mu.RLock()
+	restoredMem := reopened.destinationRateLimits[jumpHash]
+	reopened.mu.RUnlock()
+	require.True(t, restoredMem.After(time.Now()))
+	require.LessOrEqual(t, restoredMem.Unix(), maxAllowed, "restored rate limit must clamp clock-jump deadlines in memory")
+}

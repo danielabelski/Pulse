@@ -257,80 +257,82 @@ func ClassFromSMTPCode(code int) NotificationFailureClass {
 	}
 }
 
-// isCertificateOrRecordTLSError reports structured x509/TLS certificate and
-// protocol-record errors that cannot succeed on retry with the same endpoint.
+// isCertificateOrRecordTLSError reports structured x509/TLS certificate, alert,
+// and protocol-record errors that cannot succeed on retry with the same endpoint.
 func isCertificateOrRecordTLSError(err error) bool {
 	var certVerifyErr *tls.CertificateVerificationError
+	var echRejectionErr *tls.ECHRejectionError
+	var alertErr tls.AlertError
 	var unknownAuthorityErr x509.UnknownAuthorityError
 	var hostnameErr x509.HostnameError
 	var certInvalidErr x509.CertificateInvalidError
+	var systemRootsErr x509.SystemRootsError
+	var insecureAlgErr x509.InsecureAlgorithmError
+	var constraintErr x509.ConstraintViolationError
+	var unhandledExtErr x509.UnhandledCriticalExtension
 	var recordHeaderErr tls.RecordHeaderError
 	return errors.As(err, &certVerifyErr) ||
+		errors.As(err, &echRejectionErr) ||
+		errors.As(err, &alertErr) ||
 		errors.As(err, &unknownAuthorityErr) ||
 		errors.As(err, &hostnameErr) ||
 		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &systemRootsErr) ||
+		errors.As(err, &insecureAlgErr) ||
+		errors.As(err, &constraintErr) ||
+		errors.As(err, &unhandledExtErr) ||
 		errors.As(err, &recordHeaderErr)
 }
 
 // ClassifyNotificationFailureError determines the delivery failure class for a
-// send error. It prefers what the sender declared, then what Go's own error
-// types prove, and only then falls back to reading the message text.
+// send error, preferring declared classes, then Go error types, then prose.
 func ClassifyNotificationFailureError(err error) NotificationFailureClass {
 	if err == nil {
 		return NotificationFailureUnknown
 	}
-
 	var declared *NotificationFailureError
 	if errors.As(err, &declared) && declared.Class != "" {
 		return declared.Class
 	}
-
 	// Losing the final DATA acknowledgement leaves SMTP acceptance unknown.
-	// That explicit uncertainty must not become an ordinary connection verdict
-	// merely because the retained cause is EOF or another network error.
 	var unconfirmed *EmailAcceptanceUnconfirmedError
 	if errors.As(err, &unconfirmed) {
 		return NotificationFailureUnknown
 	}
-
-	// An SMTP reply code is the mail server's structured verdict. net/smtp
-	// surfaces it as *textproto.Error however deeply it is wrapped.
 	var protoErr *textproto.Error
 	if errors.As(err, &protoErr) {
 		return ClassFromSMTPCode(protoErr.Code)
 	}
-
-	// Certificate and handshake failures, before the generic network checks:
-	// a verification failure is also reachable through a dial.
+	// Certificate, TLS alert, and invalid address syntax checks run before
+	// generic network checks because net/http and net.Dial wrap them in OpError.
 	if isCertificateOrRecordTLSError(err) {
 		return NotificationFailureTLS
 	}
-
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return NotificationFailureConfiguration
+	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		return NotificationFailureConnectivity
 	}
-
 	if errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ENETRESET) ||
 		errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTDOWN) ||
+		errors.Is(err, syscall.ENETDOWN) ||
 		errors.Is(err, syscall.ETIMEDOUT) ||
 		errors.Is(err, syscall.EPIPE) {
 		return NotificationFailureConnectivity
 	}
-
-	// A failed network operation remains connectivity evidence even when its
-	// cause has no recognised prose or the sender's stage mentions AUTH/TLS.
-	// Structured SMTP replies and certificate failures have already won above.
 	var operationErr *net.OpError
 	if errors.As(err, &operationErr) {
-		// Go's TCP TLS alerts have an unexported cause inside net.OpError.
-		// Retain their native TLS diagnosis, inspecting the cause rather than
-		// a sender's AUTH/TLS stage text around an ordinary connection error.
 		for cause := operationErr.Err; cause != nil; cause = errors.Unwrap(cause) {
 			if strings.HasPrefix(cause.Error(), "tls:") {
 				return NotificationFailureTLS
@@ -338,30 +340,21 @@ func ClassifyNotificationFailureError(err error) NotificationFailureClass {
 		}
 		return NotificationFailureConnectivity
 	}
-
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return NotificationFailureConnectivity
 	}
-
-	// Local executable lookup or permission errors (for example Apprise CLI)
-	// cannot succeed on retry until the host configuration is fixed.
 	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, syscall.EACCES) {
 		return NotificationFailureConfiguration
 	}
-
 	return ClassifyNotificationFailure(err.Error())
 }
 
 // ConnectionIssue identifies the first check for a connection failure.
-// Direct tests and the attempt log must use the underlying error, never
-// receiver text or a redacted error string.
 func (class NotificationFailureClass) ConnectionIssue(err error) string {
 	if class != NotificationFailureConnectivity {
 		return ""
 	}
-	// HTTP 408 and 421 are connection failures too. A truncated error
-	// body does not override a rejection that the server already sent.
 	if status, ok := HTTPStatusFromError(err); ok && (status < 200 || status >= 300) {
 		return ""
 	}
@@ -369,7 +362,6 @@ func (class NotificationFailureClass) ConnectionIssue(err error) string {
 	var transport net.Error
 	switch {
 	case errors.As(err, &dns):
-		// The resolver itself might have timed out or refused the request.
 		return "dns"
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return "refused"
@@ -377,7 +369,8 @@ func (class NotificationFailureClass) ConnectionIssue(err error) string {
 		errors.As(err, &transport) && transport.Timeout():
 		return "timeout"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
-		errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED),
+		errors.Is(err, syscall.ENETRESET), errors.Is(err, syscall.EPIPE):
 		return "interrupted"
 	default:
 		return ""
@@ -385,19 +378,9 @@ func (class NotificationFailureClass) ConnectionIssue(err error) string {
 }
 
 // Retryable reports whether another delivery attempt could plausibly succeed.
-//
-// Authentication, configuration, rejection, and TLS certificate or handshake
-// mismatches are verdicts about the destination setup or request itself: the
-// same payload, sent again to the same destination with the same credentials
-// and TLS settings, gets the same answer. Retrying them spends attempts, delays
-// the dead letter the operator needs to see, and learns nothing. Connectivity
-// (including transient EOF/reset/timeout drops), rate limiting, and server
-// errors describe conditions that clear on their own, and an unclassified
-// failure is retried because nothing proves it will not succeed.
-//
-// A dead letter is not the end of the road: once the operator fixes the
-// credentials, certificate, or configuration, RetryTerminalFailures returns
-// retained terminal failures to the queue with a fresh budget.
+// Deterministic setup, auth, payload rejection, and TLS errors dead-letter
+// immediately; transient connectivity, rate limits, server errors, and unknown
+// failures stay retryable.
 func (class NotificationFailureClass) Retryable() bool {
 	switch class {
 	case NotificationFailureAuthentication,

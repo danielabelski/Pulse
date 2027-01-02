@@ -55,47 +55,44 @@ func (n *NotificationManager) validateWebhookURLWithContext(ctx context.Context,
 		return FailfWithClass(NotificationFailureConfiguration, "webhook URL must use http or https protocol")
 	}
 
-	// Get hostname for validation
+	// Get hostname and validate any explicit port before SSRF and DNS checks.
 	host := u.Hostname()
 	if host == "" {
 		return FailfWithClass(NotificationFailureConfiguration, "webhook URL missing hostname")
 	}
+	if port := u.Port(); port != "" {
+		if _, ok := parseNotificationPort(port); !ok {
+			return FailfWithClass(NotificationFailureConfiguration, "webhook URL port must be between 1 and 65535")
+		}
+	}
+	host = stripIPv6Zone(host)
 	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
 		return FailfWithClass(NotificationFailureConfiguration, "webhook URLs pointing to unspecified addresses are not allowed")
 	}
 
-	// Cloud metadata and credential endpoints are refused before any allowlist
-	// is consulted: no private-range entry may admit them, whether the URL names
-	// them directly, through a metadata hostname in any case or with a trailing
-	// dot, or through an IPv6 transition address that embeds one.
+	// Refuse cloud metadata endpoints before consulting any allowlist.
 	if isCloudMetadataWebhookHost(host) {
 		return errCloudMetadataWebhook()
 	}
 
-	// Block localhost and loopback addresses (SSRF protection) unless allowlisted
+	// Block localhost and loopback addresses (SSRF protection) unless allowlisted.
 	if ip := net.ParseIP(host); (ip != nil && ip.IsLoopback()) || host == "localhost" {
 		allowed := (ip != nil && n.isIPInAllowlist(ip)) ||
 			(ip == nil && (n.isIPInAllowlist(net.IPv4(127, 0, 0, 1)) || n.isIPInAllowlist(net.IPv6loopback)))
 		if !allowed {
 			return FailfWithClass(NotificationFailureConfiguration, "webhook URLs pointing to localhost are not allowed for security reasons")
 		}
-		log.Debug().
-			Str("host", host).
-			Str("url", diagnosticURL(webhookURL)).
-			Msg("localhost webhook URL allowed via allowlist")
+		log.Debug().Str("host", host).Str("url", diagnosticURL(webhookURL)).Msg("localhost webhook URL allowed via allowlist")
 	}
 
-	// Block link-local addresses named directly. Parsing the literal catches
-	// upper-case and IPv4-mapped forms that a text prefix check would miss.
+	// Block link-local IP literals directly before DNS or allowlist checks.
 	if ip := net.ParseIP(host); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
 		return FailfWithClass(NotificationFailureConfiguration, "webhook URLs pointing to link-local addresses are not allowed")
 	}
 
-	// Resolve hostname to IPs and check for private ranges (DNS rebinding protection)
+	// Resolve hostname to IPs and check for private ranges (DNS rebinding protection).
 	ips, err := n.lookupWebhookHostIPs(ctx, host)
 	if err != nil {
-		// DNS resolution failed - reject for security. The reason is shown to
-		// whoever edits the webhook, so it leaves out Pulse's own DNS server.
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) {
 			withoutServer := *dnsErr
@@ -105,35 +102,23 @@ func (n *NotificationManager) validateWebhookURLWithContext(ctx context.Context,
 		return fmt.Errorf("failed to resolve webhook hostname %s: %w (DNS resolution required for security)", host, err)
 	}
 
-	// Check all resolved IPs for private ranges
 	for _, ip := range ips {
 		if pkgsecurityutil.IsCloudMetadataIP(ip) {
 			return errCloudMetadataWebhook()
 		}
 		if isPrivateIP(ip) {
-			// Check if this private IP is in the allowlist
 			if n.isIPInAllowlist(ip) {
-				log.Debug().
-					Str("ip", ip.String()).
-					Str("url", diagnosticURL(webhookURL)).
-					Msg("webhook URL resolves to private IP in allowlist")
+				log.Debug().Str("ip", ip.String()).Str("url", diagnosticURL(webhookURL)).Msg("webhook URL resolves to private IP in allowlist")
 			} else if n.isUnusedLocalhostIPv6Answer(host, ip, ips) {
-				log.Debug().
-					Str("ip", ip.String()).
-					Str("url", diagnosticURL(webhookURL)).
-					Msg("localhost IPv6 answer is not allowlisted; delivery will use the allowlisted IPv4 loopback answer")
+				log.Debug().Str("ip", ip.String()).Str("url", diagnosticURL(webhookURL)).Msg("localhost IPv6 answer is not allowlisted; delivery will use the allowlisted IPv4 loopback answer")
 			} else {
 				return blockedPrivateWebhookAddress("webhook URL resolves to private IP %s; private networks are not allowed by default", ip)
 			}
 		}
 	}
 
-	// Ensure hostname is not just an IP address without proper DNS
-	// This helps prevent SSRF attacks using numeric IPs to bypass filters
 	if u.Scheme == "https" && isNumericIP(host) {
-		log.Warn().
-			Str("url", diagnosticURL(webhookURL)).
-			Msg("webhook URL uses numeric IP with HTTPS - certificate validation may fail")
+		log.Warn().Str("url", diagnosticURL(webhookURL)).Msg("webhook URL uses numeric IP with HTTPS - certificate validation may fail")
 	}
 
 	return nil
@@ -145,7 +130,7 @@ func isCloudMetadataWebhookHost(host string) bool {
 	if pkgsecurityutil.IsCloudMetadataHostname(host) {
 		return true
 	}
-	ip := net.ParseIP(host)
+	ip := net.ParseIP(stripIPv6Zone(host))
 	return ip != nil && pkgsecurityutil.IsCloudMetadataIP(ip)
 }
 
@@ -221,37 +206,29 @@ func isNumericIP(host string) bool {
 	return len(host) > 0 && (strings.Contains(host, ".") || strings.Contains(host, ":"))
 }
 
-// UpdateAllowedPrivateCIDRs parses and updates the list of allowed private CIDR ranges for webhooks
-// ParseAllowedPrivateCIDRs validates a comma-separated CIDR string and returns
-// the parsed networks. It does NOT modify any runtime state — use
-// ApplyAllowedPrivateCIDRs to commit the result.
+// ParseAllowedPrivateCIDRs validates a comma-separated CIDR string without
+// modifying runtime state; use ApplyAllowedPrivateCIDRs to commit it.
 func ParseAllowedPrivateCIDRs(cidrsString string) ([]*net.IPNet, error) {
 	if cidrsString == "" {
 		return nil, nil
 	}
-
-	cidrs := strings.Split(cidrsString, ",")
 	var parsedNets []*net.IPNet
-
-	for _, cidr := range cidrs {
+	for _, cidr := range strings.Split(cidrsString, ",") {
 		cidr = strings.TrimSpace(cidr)
 		if cidr == "" {
 			continue
 		}
-
-		// Support bare IPs by adding /32 or /128
 		if !strings.Contains(cidr, "/") {
 			ip := net.ParseIP(cidr)
 			if ip == nil {
 				return nil, fmt.Errorf("invalid IP address: %s", cidr)
 			}
 			if ip.To4() != nil {
-				cidr = cidr + "/32"
+				cidr += "/32"
 			} else {
-				cidr = cidr + "/128"
+				cidr += "/128"
 			}
 		}
-
 		_, ipNet, err := net.ParseCIDR(cidr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid CIDR range %s: %w", cidr, err)
@@ -259,10 +236,8 @@ func ParseAllowedPrivateCIDRs(cidrsString string) ([]*net.IPNet, error) {
 		if cidrContainsUnspecifiedIP(ipNet) {
 			return nil, fmt.Errorf("CIDR range %s includes an unspecified address", cidr)
 		}
-
 		parsedNets = append(parsedNets, ipNet)
 	}
-
 	return parsedNets, nil
 }
 

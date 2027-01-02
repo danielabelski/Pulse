@@ -15,10 +15,15 @@ func rateLimitFor(key string) rateLimitID {
 	return sha256.Sum256([]byte(key))
 }
 
-// Restore before admitting the first worker. Normal queue sweeps can then
-// check the in-memory deadlines without reading SQLite for every alert.
+// Restore before admitting the first worker, clamping any impossible future
+// deadline left behind by a backward host clock jump.
 func (nq *NotificationQueue) restoreDestinationRateLimits() error {
-	rows, err := nq.db.Query(`SELECT destination_hash, retry_at FROM notification_rate_limits WHERE retry_at > ?`, time.Now().Unix())
+	now := time.Now()
+	maxUntil := queueDeadline(now.Add(maxNotificationRetryAfter)).Unix()
+	if _, err := nq.db.Exec(`UPDATE notification_rate_limits SET retry_at = ? WHERE retry_at > ?`, maxUntil, maxUntil); err != nil {
+		return err
+	}
+	rows, err := nq.db.Query(`SELECT destination_hash, retry_at FROM notification_rate_limits WHERE retry_at > ?`, now.Unix())
 	if err != nil {
 		return err
 	}
@@ -47,8 +52,12 @@ func (nq *NotificationQueue) destinationRateLimitedNoLock(key string) bool {
 }
 
 func (nq *NotificationQueue) noteDestinationRateLimit(key string, until time.Time) error {
-	if key == "" || !until.After(time.Now()) {
+	now := time.Now()
+	if key == "" || !until.After(now) {
 		return nil
+	}
+	if maxUntil := now.Add(maxNotificationRetryAfter); until.After(maxUntil) {
+		until = maxUntil
 	}
 	id := rateLimitFor(key)
 	nq.mu.Lock()
@@ -57,12 +66,11 @@ func (nq *NotificationQueue) noteDestinationRateLimit(key string, until time.Tim
 		return nil
 	}
 	nq.destinationRateLimits[id] = until
-	// Save the wait first. Even if the process exits before it can reschedule
-	// the sending row, startup must not send it or its siblings too soon.
+	// Round up to whole seconds so a restart never wakes early into another 429.
 	_, err := nq.db.Exec(`
 		INSERT INTO notification_rate_limits (destination_hash, retry_at) VALUES (?, ?)
 		ON CONFLICT(destination_hash) DO UPDATE SET retry_at = excluded.retry_at
-	`, id[:], until.Unix())
+	`, id[:], queueDeadline(until).Unix())
 	return err
 }
 

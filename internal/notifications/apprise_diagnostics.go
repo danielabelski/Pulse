@@ -80,6 +80,7 @@ func safeAppriseError(operation string, err error) error {
 			"URL userinfo is not allowed", "base URL must not include query or fragment",
 			"URL host is required", "URL hostname is required", "base URL path must be host-local",
 			"webhook URL userinfo is not allowed", "webhook URL missing hostname",
+			"webhook URL port must be between 1 and 65535",
 			"webhook URLs pointing to unspecified addresses are not allowed",
 			"webhook URLs pointing to localhost are not allowed for security reasons",
 			"webhook URLs pointing to link-local addresses are not allowed",

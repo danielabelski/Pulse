@@ -254,3 +254,12 @@ func TestEmailReceiptUpgradesWithoutChangingEarlierDelivery(t *testing.T) {
 	require.Len(t, jobs, 1)
 	require.Empty(t, jobs[0].emailRecipients)
 }
+
+func TestEmailRecipientSetHandlesUnmatchedRefusalAndMismatchedMask(t *testing.T) {
+	t.Parallel()
+	recipients := []string{"a@example.test", "b@example.test"}
+	require.Equal(t, emailRecipientSet("11"), acceptedMailboxes(recipients, []string{"unknown@example.test"}))
+	require.Equal(t, emailRecipientSet("10"), acceptedMailboxes(recipients, []string{"unknown@example.test", "B@example.test"}))
+	require.Equal(t, emailRecipientSet("invalid"), emailRecipientSet("111").afterRefusals([]string{"a@example.test"}, []string{"a@example.test"}))
+	require.Equal(t, emailRecipientSet("invalid"), emailRecipientSet("10").afterRefusals(recipients, []string{"a@example.test"}))
+}

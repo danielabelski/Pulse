@@ -51,8 +51,8 @@ func notificationOrigin(u *url.URL) (string, bool) {
 	default:
 		return "", false
 	}
-	number, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || number == 0 {
+	number, ok := parseNotificationPort(port)
+	if !ok {
 		return "", false
 	}
 	host := u.Hostname()
@@ -61,5 +61,17 @@ func notificationOrigin(u *url.URL) (string, bool) {
 	} else {
 		host = pkgsecurityutil.LowerASCII(host)
 	}
-	return scheme + "://" + net.JoinHostPort(host, strconv.FormatUint(number, 10)), true
+	return scheme + "://" + net.JoinHostPort(host, strconv.FormatUint(uint64(number), 10)), true
+}
+
+func parseNotificationPort(port string) (uint16, bool) {
+	n, err := strconv.ParseUint(port, 10, 16)
+	return uint16(n), err == nil && n > 0
+}
+
+func stripIPv6Zone(host string) string {
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() != "" {
+		return addr.WithZone("").String()
+	}
+	return host
 }

@@ -239,3 +239,55 @@ func TestNtfyGroupedMessageHugePrimaryKeepsCount(t *testing.T) {
 		t.Fatalf("count or alerts missing:\n%s", got)
 	}
 }
+
+func TestNtfyGroupedWithInvalidUTF8PreservesFooterAndCount(t *testing.T) {
+	t.Parallel()
+	manager, url, receipts := newNtfyLimitServer(t)
+	webhook := WebhookConfig{Name: "ntfy", URL: url, Enabled: true, Service: "ntfy"}
+
+	// Construct payloads whose raw bytes fit under 4,096 bytes, while UTF-8
+	// replacement of separated invalid bytes (1 byte -> 3-byte U+FFFD each)
+	// expands them well past the 4,096-byte ntfy limit.
+	list := ntfyBudgetAlerts(45)
+	for i := range list {
+		list[i].Message = strings.Repeat("x\xff", 20)
+	}
+	if err := manager.sendGroupedWebhook(webhook, list); err != nil {
+		t.Fatalf("grouped ntfy send with invalid UTF-8 failed: %v", err)
+	}
+	got := <-receipts
+	body := string(got.body)
+	if len(got.body) > ntfyMessageByteLimit || !utf8.Valid(got.body) {
+		t.Fatalf("firing body is %d bytes (valid UTF-8 %v), want <= %d", len(got.body), utf8.Valid(got.body), ntfyMessageByteLimit)
+	}
+	for _, want := range []string{"Alert Details:", "View in Pulse:", "more not shown"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("firing body lost %q after invalid UTF-8 expansion:\n%s", want, body)
+		}
+	}
+
+	resolvedAlerts := ntfyBudgetAlerts(70)
+	for i := range resolvedAlerts {
+		resolvedAlerts[i].ResourceName = fmt.Sprintf("v%02d-%s", i, strings.Repeat("x\xff", 12))
+	}
+	if err := manager.sendResolvedWebhook(webhook, resolvedAlerts, time.Now()); err != nil {
+		t.Fatalf("resolved ntfy send with invalid UTF-8 failed: %v", err)
+	}
+	got = <-receipts
+	body = string(got.body)
+	if len(got.body) > ntfyMessageByteLimit || !utf8.Valid(got.body) {
+		t.Fatalf("resolved body is %d bytes (valid UTF-8 %v), want <= %d", len(got.body), utf8.Valid(got.body), ntfyMessageByteLimit)
+	}
+	idx := strings.Index(body, "… and ")
+	if idx < 0 {
+		t.Fatalf("resolved body missing omission marker after invalid UTF-8 expansion:\n%s", body)
+	}
+	shown := strings.Count(body, "\n- ")
+	var omitted int
+	if _, err := fmt.Sscanf(body[idx:], "… and %d more not shown", &omitted); err != nil {
+		t.Fatalf("parse resolved omission line: %v\n%s", err, body)
+	}
+	if shown+omitted != len(resolvedAlerts) {
+		t.Fatalf("resolved shown %d + omitted %d != %d", shown, omitted, len(resolvedAlerts))
+	}
+}
