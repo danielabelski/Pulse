@@ -38,17 +38,35 @@ const HEADER_PRIMITIVES = [
   'PlatformSectionTabs',
 ];
 
+const HEADER_PRIMITIVE_PATTERNS = new Map(
+  HEADER_PRIMITIVES.map((primitive) => [primitive, new RegExp(`<${primitive}\\b`)]),
+);
+const fileContentCache = new Map();
+const directPrimitivesCache = new Map();
+const resolvedImportCache = new Map();
+const importedFilesCache = new Map();
+
 function readFileSafe(relPath) {
+  if (fileContentCache.has(relPath)) {
+    return fileContentCache.get(relPath);
+  }
   const absPath = path.join(ROOT, relPath);
-  if (!fs.existsSync(absPath)) return '';
-  return fs.readFileSync(absPath, 'utf8');
+  const content = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '';
+  fileContentCache.set(relPath, content);
+  return content;
 }
 
 function hasPrimitive(content, primitive) {
-  return new RegExp(`<${primitive}\\b`).test(content);
+  const pattern = HEADER_PRIMITIVE_PATTERNS.get(primitive) ?? new RegExp(`<${primitive}\\b`);
+  return pattern.test(content);
 }
 
 function resolveImport(specifier, fromFile) {
+  const cacheKey = `${fromFile}\0${specifier}`;
+  if (resolvedImportCache.has(cacheKey)) {
+    return resolvedImportCache.get(cacheKey);
+  }
+
   let basePath = null;
   if (specifier.startsWith('@/')) {
     basePath = path.join(ROOT, 'src', specifier.slice(2));
@@ -57,6 +75,7 @@ function resolveImport(specifier, fromFile) {
   }
 
   if (!basePath) {
+    resolvedImportCache.set(cacheKey, null);
     return null;
   }
 
@@ -70,16 +89,23 @@ function resolveImport(specifier, fromFile) {
 
   for (const candidate of candidates) {
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      return path.relative(ROOT, candidate);
+      const resolved = path.relative(ROOT, candidate);
+      resolvedImportCache.set(cacheKey, resolved);
+      return resolved;
     }
   }
 
+  resolvedImportCache.set(cacheKey, null);
   return null;
 }
 
 function getImportedLocalFiles(relPath) {
+  if (importedFilesCache.has(relPath)) {
+    return importedFilesCache.get(relPath);
+  }
   const content = readFileSafe(relPath);
   if (!content) {
+    importedFilesCache.set(relPath, []);
     return [];
   }
 
@@ -94,7 +120,19 @@ function getImportedLocalFiles(relPath) {
     }
   }
 
-  return Array.from(imports);
+  const list = Array.from(imports);
+  importedFilesCache.set(relPath, list);
+  return list;
+}
+
+function getDirectPrimitives(relPath) {
+  if (directPrimitivesCache.has(relPath)) {
+    return directPrimitivesCache.get(relPath);
+  }
+  const content = readFileSafe(relPath);
+  const direct = HEADER_PRIMITIVES.filter((primitive) => hasPrimitive(content, primitive));
+  directPrimitivesCache.set(relPath, direct);
+  return direct;
 }
 
 function collectPrimitiveUsage(relPath, visited = new Set()) {
@@ -103,10 +141,7 @@ function collectPrimitiveUsage(relPath, visited = new Set()) {
   }
   visited.add(relPath);
 
-  const content = readFileSafe(relPath);
-  const primitives = new Set(
-    HEADER_PRIMITIVES.filter((primitive) => hasPrimitive(content, primitive)),
-  );
+  const primitives = new Set(getDirectPrimitives(relPath));
 
   for (const importedFile of getImportedLocalFiles(relPath)) {
     for (const primitive of collectPrimitiveUsage(importedFile, visited)) {

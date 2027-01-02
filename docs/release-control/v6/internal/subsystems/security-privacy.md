@@ -6194,6 +6194,13 @@ changed public base or incompatible newly published service refuses the old
 completion. The new comparisons do no network or signing-file I/O under the
 manager lock and never transfer pending requests across trust snapshots.
 
+Metadata loaded from a URL is fetched again when a login starts: hourly, or a
+minute after the last try once an IdP response was refused. The fetch keeps the
+same outbound boundary, holds no service or manager lock and is limited to five
+seconds. A failed or unusable answer keeps the loaded trust. A changed one
+replaces it and drops requests still pending under the old trust.
+Proof: `internal/api/saml_metadata_refresh_test.go`.
+
 The existing ACS checks for current saved config/policy, assertion signatures,
 issuer/audience, request/browser binding, single use and local session effects
 are unchanged. Explicit resets still replace a prior service even for identical
@@ -6400,6 +6407,12 @@ answer. Audit webhooks stay with administrators.
 - A token may acknowledge a Docker command only when the command's host reports with it.
 - While `sso.enc` cannot be read, an installation without another sign-in method no
   longer admits local callers. `docs/TROUBLESHOOTING.md` describes recovery.
+- A v5 `oidc.enc` written after `sso.enc` decides the legacy provider once: its secret,
+  its limits and whether it is on. The `OIDC_*` variables v5 applied over that file are
+  applied during this move. When `sso.enc` is newer and still holds v5's own copy, only
+  the `OIDC_ALLOWED_*` limits are added to it. Every v6 save sets `legacyOidcImported` in `sso.enc`, and a
+  marked file is never changed from `oidc.enc`. Proof:
+  `internal/config/sso_newer_legacy_oidc_test.go`.
 
 Proofs: `internal/api/token_and_role_checks_test.go`,
 `TestSSOLoadFailureRequiresSignInFromLoopback` in

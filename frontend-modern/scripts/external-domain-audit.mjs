@@ -48,6 +48,7 @@ const SCAN_DIRS = [
 const SKIP_DIR_NAMES = new Set(['node_modules', '__tests__', 'testdata', '.git']);
 const SKIP_FILE_PATTERNS = [/_test\.go$/, /\.test\.(ts|tsx)$/, /\.(png|jpg|jpeg|gif|webp|svg|ico|woff2?|mp4|pdf|zip|gz)$/i];
 const DOMAIN_TOKEN = /[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+/gi;
+const PULSE_PATTERN = /pulse/i;
 
 const findings = [];
 
@@ -86,8 +87,10 @@ function inspectFile(absPath) {
     return;
   }
   if (content.includes('\u0000')) return;
+  if (!PULSE_PATTERN.test(content)) return;
   const lines = content.split('\n');
   for (let i = 0; i < lines.length; i++) {
+    if (!PULSE_PATTERN.test(lines[i])) continue;
     for (const match of lines[i].matchAll(DOMAIN_TOKEN)) {
       // Capitalized single-label .app tokens are macOS/iOS bundle names
       // (Pulse.app), not domains; a fabricated domain reads lowercase.

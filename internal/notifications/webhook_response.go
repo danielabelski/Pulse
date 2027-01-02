@@ -31,28 +31,39 @@ func webhookRetryMinimum(service string) time.Duration {
 }
 
 func parseNotificationRetryAfterSeconds(raw string) (time.Duration, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, false
-	}
-	secs, err := strconv.ParseFloat(trimmed, 64)
+	secs, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
 		return 0, false
 	}
+	return clampNotificationRetryAfter(secs), true
+}
+
+func clampNotificationRetryAfter(secs float64) time.Duration {
 	if secs >= maxNotificationRetryAfter.Seconds() {
-		return maxNotificationRetryAfter, true
+		return maxNotificationRetryAfter
 	}
-	return time.Duration(math.Ceil(secs)) * time.Second, true
+	return time.Duration(math.Ceil(secs)) * time.Second
+}
+
+// parseNotificationRetryAfterEpoch converts a Unix-epoch reset header (used by
+// ntfy, Discord, and common reverse proxies on HTTP 429) into a bounded delay.
+func parseNotificationRetryAfterEpoch(raw string, now time.Time) (time.Duration, bool) {
+	secs, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 1e9 {
+		return 0, false
+	}
+	delay := secs - float64(now.UnixNano())/1e9
+	if delay <= 0 {
+		return 0, false
+	}
+	return clampNotificationRetryAfter(delay), true
 }
 
 // parseNotificationRetryAfter parses bounded retry-delay headers from HTTP
 // 429/503 responses without reading or logging any response body or echoing
 // raw header text.
 func parseNotificationRetryAfter(headers http.Header, statusCode int, now time.Time) (time.Duration, bool) {
-	if headers == nil {
-		return 0, false
-	}
-	if statusCode != http.StatusTooManyRequests && statusCode != http.StatusServiceUnavailable {
+	if headers == nil || (statusCode != http.StatusTooManyRequests && statusCode != http.StatusServiceUnavailable) {
 		return 0, false
 	}
 	if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
@@ -60,8 +71,7 @@ func parseNotificationRetryAfter(headers http.Header, statusCode int, now time.T
 			return delay, true
 		}
 		if retryAt, err := http.ParseTime(raw); err == nil {
-			delay := retryAt.Sub(now)
-			if delay > 0 {
+			if delay := retryAt.Sub(now); delay > 0 {
 				return min(max(delay, time.Second), maxNotificationRetryAfter), true
 			}
 		}
@@ -70,8 +80,45 @@ func parseNotificationRetryAfter(headers http.Header, statusCode int, now time.T
 		if delay, ok := parseNotificationRetryAfterSeconds(headers.Get("X-RateLimit-Reset-After")); ok {
 			return delay, true
 		}
+		if delay, ok := parseNotificationRetryAfterSeconds(headers.Get("RateLimit-Reset")); ok {
+			return delay, true
+		}
+		if delay, ok := parseNotificationRetryAfterEpoch(headers.Get("X-RateLimit-Reset"), now); ok {
+			return delay, true
+		}
 	}
 	return 0, false
+}
+
+// parseWebhookRateLimitBody extracts a bounded cooldown from Telegram or
+// Discord HTTP 429 JSON bodies when headers are absent or shorter. No part of
+// the body is ever retained or logged.
+func parseWebhookRateLimitBody(service string, body []byte) (time.Duration, bool) {
+	var secs float64
+	switch service {
+	case "telegram":
+		var reply struct {
+			Parameters struct {
+				RetryAfter float64 `json:"retry_after"`
+			} `json:"parameters"`
+		}
+		if json.Unmarshal(body, &reply) != nil {
+			return 0, false
+		}
+		secs = reply.Parameters.RetryAfter
+	case "discord":
+		var reply struct {
+			RetryAfter float64 `json:"retry_after"`
+		}
+		if json.Unmarshal(body, &reply) != nil {
+			return 0, false
+		}
+		secs = reply.RetryAfter
+	}
+	if math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
+		return 0, false
+	}
+	return clampNotificationRetryAfter(secs), true
 }
 
 // Microsoft Teams connectors answer HTTP 200 even when they could not post the
@@ -88,7 +135,7 @@ func webhookReceiptLimit(service string) int64 {
 		// These services return the posted message. A long alert with
 		// JSON escaping can take tens of KiB, even within service limits.
 		return 64 << 10
-	case "pushover", "slack", "apprise":
+	case "pushover", "slack", "mattermost", "pagerduty", "apprise":
 		return webhookVerdictBytes
 	}
 	return 0
@@ -96,7 +143,7 @@ func webhookReceiptLimit(service string) int64 {
 
 func confirmsWebhookSend(service string, body []byte) bool {
 	switch service {
-	case "slack":
+	case "slack", "mattermost":
 		return bytes.Equal(bytes.TrimSpace(body), []byte("ok"))
 	case "apprise":
 		// Both notify endpoints return an explicit null error and an array
@@ -136,9 +183,10 @@ func confirmsWebhookSend(service string, body []byte) bool {
 			message.Code == nil && message.Error == nil && message.Errors == nil && message.ErrorCode == nil
 	}
 	var reply struct {
-		Status int  `json:"status"`
-		OK     bool `json:"ok"`
-		Result struct {
+		Status   json.RawMessage `json:"status"`
+		DedupKey string          `json:"dedup_key"`
+		OK       bool            `json:"ok"`
+		Result   struct {
 			MessageID int64 `json:"message_id"`
 		} `json:"result"`
 		Event     string          `json:"event"`
@@ -155,7 +203,11 @@ func confirmsWebhookSend(service string, body []byte) bool {
 	}
 	switch service {
 	case "pushover":
-		return reply.Status == 1
+		var status int
+		return json.Unmarshal(reply.Status, &status) == nil && status == 1
+	case "pagerduty":
+		var status string
+		return json.Unmarshal(reply.Status, &status) == nil && status == "success" && strings.TrimSpace(reply.DedupKey) != ""
 	case "telegram":
 		return reply.OK && reply.Result.MessageID > 0
 	case "ntfy":
@@ -179,14 +231,16 @@ func readWebhookResponse(resp *http.Response, service string) (*webhookHTTPResul
 	// Only the configured connector can give that text a delivery meaning.
 	var start bytes.Buffer
 	teamsSuccess := (service == "teams" || service == "teams-adaptive") && resp.StatusCode >= 200 && resp.StatusCode < 300
-	telegramLimit := service == "telegram" && resp.StatusCode == http.StatusTooManyRequests
+	bodyRateLimit := (service == "telegram" || service == "discord") && resp.StatusCode == http.StatusTooManyRequests
 	var receiptLimit int64
-	if resp.StatusCode == http.StatusOK && resp.ContentLength > 0 &&
+	receiptStatus := (service == "pagerduty" && resp.StatusCode == http.StatusAccepted) ||
+		(service != "pagerduty" && resp.StatusCode == http.StatusOK)
+	if receiptStatus && resp.ContentLength > 0 &&
 		!resp.Uncompressed && resp.Header.Get("Content-Encoding") == "" {
 		receiptLimit = webhookReceiptLimit(service)
 	}
 	limit := receiptLimit
-	if teamsSuccess || telegramLimit {
+	if teamsSuccess || bodyRateLimit {
 		limit = webhookVerdictBytes
 	}
 	if limit > 0 {
@@ -206,17 +260,9 @@ func readWebhookResponse(resp *http.Response, service string) (*webhookHTTPResul
 		return result, nil
 	}
 	retryAfter, _ := parseNotificationRetryAfter(result.headers, resp.StatusCode, time.Now())
-	// The Bot API can give the flood-control wait in seconds instead of a
-	// header. Only trust complete, bounded JSON and never shorten a header wait.
-	if telegramLimit && err == nil && result.responseBytes <= webhookVerdictBytes {
-		var reply struct {
-			Parameters struct {
-				RetryAfter int64 `json:"retry_after"`
-			} `json:"parameters"`
-		}
-		if json.Unmarshal(start.Bytes(), &reply) == nil && reply.Parameters.RetryAfter > 0 {
-			seconds := min(reply.Parameters.RetryAfter, int64(maxNotificationRetryAfter/time.Second))
-			retryAfter = max(retryAfter, time.Duration(seconds)*time.Second)
+	if bodyRateLimit && err == nil && result.responseBytes <= webhookVerdictBytes {
+		if bodyDelay, ok := parseWebhookRateLimitBody(service, start.Bytes()); ok {
+			retryAfter = max(retryAfter, bodyDelay)
 		}
 	}
 	if err != nil {
