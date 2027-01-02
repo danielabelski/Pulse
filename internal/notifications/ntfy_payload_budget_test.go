@@ -246,10 +246,11 @@ func TestNtfyGroupedWithInvalidUTF8PreservesFooterAndCount(t *testing.T) {
 	webhook := WebhookConfig{Name: "ntfy", URL: url, Enabled: true, Service: "ntfy"}
 
 	// Construct payloads whose raw bytes fit under 4,096 bytes, while UTF-8
-	// replacement (1 byte -> 3-byte U+FFFD) expands them past the limit.
+	// replacement of separated invalid bytes (1 byte -> 3-byte U+FFFD each)
+	// expands them well past the 4,096-byte ntfy limit.
 	list := ntfyBudgetAlerts(45)
 	for i := range list {
-		list[i].Message = strings.Repeat("a", 20) + strings.Repeat("\xff", 16)
+		list[i].Message = strings.Repeat("x\xff", 20)
 	}
 	if err := manager.sendGroupedWebhook(webhook, list); err != nil {
 		t.Fatalf("grouped ntfy send with invalid UTF-8 failed: %v", err)
@@ -265,9 +266,9 @@ func TestNtfyGroupedWithInvalidUTF8PreservesFooterAndCount(t *testing.T) {
 		}
 	}
 
-	resolvedAlerts := ntfyBudgetAlerts(85)
+	resolvedAlerts := ntfyBudgetAlerts(70)
 	for i := range resolvedAlerts {
-		resolvedAlerts[i].ResourceName = fmt.Sprintf("vm-%03d-%s", i, strings.Repeat("\xff", 10))
+		resolvedAlerts[i].ResourceName = fmt.Sprintf("v%02d-%s", i, strings.Repeat("x\xff", 12))
 	}
 	if err := manager.sendResolvedWebhook(webhook, resolvedAlerts, time.Now()); err != nil {
 		t.Fatalf("resolved ntfy send with invalid UTF-8 failed: %v", err)
