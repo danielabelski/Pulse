@@ -22,6 +22,7 @@ import (
 	proxmoxrecoverymapper "github.com/rcourtman/pulse-go-rewrite/internal/recovery/mapper/proxmox"
 	recoverystore "github.com/rcourtman/pulse-go-rewrite/internal/recovery/store"
 	"github.com/rcourtman/pulse-go-rewrite/internal/unifiedresources"
+	"github.com/rcourtman/pulse-go-rewrite/internal/utils"
 	"github.com/rcourtman/pulse-go-rewrite/pkg/pbs"
 	"github.com/rcourtman/pulse-go-rewrite/pkg/proxmox"
 	"github.com/rs/zerolog/log"
@@ -622,7 +623,7 @@ func (m *Monitor) pollStorageBackupsWithNodes(ctx context.Context, instanceName 
 					Instance:     instanceName,
 					Type:         backupType,
 					VMID:         content.VMID,
-					Time:         time.Unix(content.CTime, 0),
+					Time:         time.Unix(utils.EncodableUnixSeconds(content.CTime), 0),
 					CTime:        content.CTime,
 					Size:         int64(size),
 					Format:       content.Format,
@@ -1495,6 +1496,9 @@ func (m *Monitor) pollGuestSnapshots(ctx context.Context, instanceName string, c
 		node      string
 		guestType string
 		vmid      int
+		// unlisted guests have saved snapshots but left the guest inventory.
+		// They are read only to learn whether Proxmox still has them.
+		unlisted bool
 	}
 
 	targets := make([]guestSnapshotPollTarget, 0, activeGuests)
@@ -1523,6 +1527,21 @@ func (m *Monitor) pollGuestSnapshots(ctx context.Context, instanceName string, c
 		})
 	}
 
+	listedVMIDs := make(map[int]struct{}, len(vms)+len(containers))
+	for _, vm := range vms {
+		listedVMIDs[vm.VMID()] = struct{}{}
+	}
+	for _, ct := range containers {
+		listedVMIDs[ct.VMID()] = struct{}{}
+	}
+	var unlisted []guestSnapshotPollTarget
+	for _, prev := range previousSnapshots {
+		target := guestSnapshotPollTarget{node: prev.Node, guestType: prev.Type, vmid: prev.VMID, unlisted: true}
+		if _, listed := listedVMIDs[prev.VMID]; !listed && !slices.Contains(unlisted, target) {
+			unlisted = append(unlisted, target)
+		}
+	}
+
 	type guestSnapshotPollResult struct {
 		target    guestSnapshotPollTarget
 		snapshots []models.GuestSnapshot
@@ -1538,7 +1557,7 @@ func (m *Monitor) pollGuestSnapshots(ctx context.Context, instanceName string, c
 			Instance:    instanceName,
 			Type:        target.guestType,
 			VMID:        target.vmid,
-			Time:        time.Unix(snap.SnapTime, 0),
+			Time:        time.Unix(utils.EncodableUnixSeconds(snap.SnapTime), 0),
 			Description: snap.Description,
 			Parent:      snap.Parent,
 			// Being a VM does not mean this snapshot saved its memory.
@@ -1561,7 +1580,7 @@ func (m *Monitor) pollGuestSnapshots(ctx context.Context, instanceName string, c
 	queue := make(chan guestSnapshotPollTarget)
 	results := make(chan guestSnapshotPollResult, pveGuestSnapshotFetchWorkers)
 	var wg sync.WaitGroup
-	for i := 0; i < min(len(targets), pveGuestSnapshotFetchWorkers); i++ {
+	for i := 0; i < min(len(targets)+len(unlisted), pveGuestSnapshotFetchWorkers); i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1604,13 +1623,36 @@ func (m *Monitor) pollGuestSnapshots(ctx context.Context, instanceName string, c
 				return
 			}
 		}
+		for _, target := range unlisted {
+			select {
+			case queue <- target:
+			case <-snapshotCtx.Done():
+				return
+			}
+		}
 	}()
 	go func() {
 		wg.Wait()
 		close(results)
 	}()
 
+	// A guest absent from the inventory may only be unread. It is deleted when
+	// every node it was last seen on says that it has no such guest.
+	deletedVMIDs := make(map[int]struct{})
+	unconfirmed := make(map[int]int)
+	for _, target := range unlisted {
+		unconfirmed[target.vmid]++
+	}
 	for result := range results {
+		if result.target.unlisted {
+			if !proxmox.IsGuestConfigMissing(result.err) {
+				continue
+			}
+			if unconfirmed[result.target.vmid]--; unconfirmed[result.target.vmid] == 0 {
+				deletedVMIDs[result.target.vmid] = struct{}{}
+			}
+			continue
+		}
 		if result.polled {
 			polledGuestKeys[result.target.key] = struct{}{}
 			polledVMIDs[result.target.vmid] = struct{}{}
@@ -1671,6 +1713,9 @@ func (m *Monitor) pollGuestSnapshots(ctx context.Context, instanceName string, c
 		// A VMID is unique on its connection, so a listing also replaces what
 		// was read on the node the guest has since migrated from.
 		if _, polled := polledVMIDs[prev.VMID]; polled {
+			continue
+		}
+		if _, deleted := deletedVMIDs[prev.VMID]; deleted {
 			continue
 		}
 		allSnapshots = append(allSnapshots, prev)
@@ -1745,7 +1790,7 @@ func (m *Monitor) pollGuestSnapshots(ctx context.Context, instanceName string, c
 			Err(evidenceErr).
 			Str("instance", instanceName).
 			Msg("Failed to attach PVE snapshot recovery evidence; preserving existing points")
-	} else if len(targets) > 0 && len(polledGuestKeys) == len(targets) &&
+	} else if len(targets)+len(deletedVMIDs) > 0 && len(polledGuestKeys) == len(targets) &&
 		carriedForward == 0 && snapshotCtx.Err() == nil {
 		// Success for every loaded guest establishes absence for those guests
 		// only. After monitor replacement even the live carry-forward can be
@@ -1757,7 +1802,13 @@ func (m *Monitor) pollGuestSnapshots(ctx context.Context, instanceName string, c
 			}
 		}
 		readGuests := make(map[recoverystore.PVESnapshotGuest]struct{}, len(targets))
-		for _, target := range targets {
+		readTargets := targets
+		for _, target := range unlisted {
+			if _, deleted := deletedVMIDs[target.vmid]; deleted {
+				readTargets = append(readTargets, target)
+			}
+		}
+		for _, target := range readTargets {
 			readGuests[recoverystore.PVESnapshotGuest{Node: target.node, Kind: target.guestType, VMID: target.vmid}] = struct{}{}
 			// The guest is on this node only, so what is stored for it under
 			// the connection's other nodes dates from before it migrated.
@@ -2011,18 +2062,14 @@ func (m *Monitor) removeFailedPVENode(instanceName string) {
 
 // removeFailedPBSNode removes a PBS node and all its resources from state
 func (m *Monitor) removeFailedPBSNode(instanceName string) {
-	// Remove PBS instance by passing empty array
-	currentInstances := m.state.PBSInstances
-	var updatedInstances []models.PBSInstance
-	for _, inst := range currentInstances {
-		if inst.Name != instanceName {
-			updatedInstances = append(updatedInstances, inst)
-		}
-	}
-	m.state.UpdatePBSInstances(updatedInstances)
+	m.state.RemovePBSInstance(instanceName)
 
-	// Remove PBS backups
+	// Remove PBS backups, and read them again as soon as access is back
+	// instead of at the next scheduled scan.
 	m.state.UpdatePBSBackups(instanceName, []models.PBSBackup{})
+	m.mu.Lock()
+	delete(m.lastPBSBackupPoll, instanceName)
+	m.mu.Unlock()
 
 	// Set connection health to false
 	m.setProviderConnectionHealth(InstanceTypePBS, instanceName, false)
@@ -2030,15 +2077,7 @@ func (m *Monitor) removeFailedPBSNode(instanceName string) {
 
 // removeFailedPMGInstance removes PMG data from state when authentication fails repeatedly
 func (m *Monitor) removeFailedPMGInstance(instanceName string) {
-	currentInstances := m.state.PMGInstances
-	updated := make([]models.PMGInstance, 0, len(currentInstances))
-	for _, inst := range currentInstances {
-		if inst.Name != instanceName {
-			updated = append(updated, inst)
-		}
-	}
-
-	m.state.UpdatePMGInstances(updated)
+	m.state.RemovePMGInstance(instanceName)
 	m.state.UpdatePMGBackups(instanceName, nil)
 	m.setProviderConnectionHealth(InstanceTypePMG, instanceName, false)
 }
@@ -2221,7 +2260,7 @@ func (m *Monitor) pollPBSBackupsWithLiveLimit(ctx context.Context, instanceName 
 				cached := existingGroups[key]
 				retainedGroups[key] = struct{}{}
 
-				lastBackupTime := time.Unix(group.LastBackup, 0)
+				lastBackupTime := time.Unix(utils.EncodableUnixSeconds(group.LastBackup), 0)
 				hasCachedData := len(cached.snapshots) > 0
 				cacheRead := m.pbsBackupCacheReadFor(instanceName, key)
 				cacheCountMatches := cacheRead.snapshotCount == group.BackupCount &&
@@ -2836,7 +2875,7 @@ func convertPBSSnapshots(instanceName, datastore, namespace string, snapshots []
 
 	backups := make([]models.PBSBackup, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		backupTime := time.Unix(snapshot.BackupTime, 0)
+		backupTime := time.Unix(utils.EncodableUnixSeconds(snapshot.BackupTime), 0)
 		backupID := fmt.Sprintf("pbs-%s-%s-%s-%s-%s-%d",
 			instanceName, datastore, namespace,
 			snapshot.BackupType, snapshot.BackupID,
@@ -3006,6 +3045,8 @@ func (m *Monitor) pollBackupTasksWithNodes(ctx context.Context, instanceName str
 
 		taskID := fmt.Sprintf("%s-%s", instanceName, task.UPID)
 
+		startTime := utils.EncodableUnixSeconds(task.StartTime)
+		endTime := utils.EncodableUnixSeconds(task.EndTime)
 		backupTask := models.BackupTask{
 			ID:         taskID,
 			Node:       task.Node,
@@ -3013,13 +3054,13 @@ func (m *Monitor) pollBackupTasksWithNodes(ctx context.Context, instanceName str
 			Type:       task.Type,
 			VMID:       vmid,
 			Status:     task.Status,
-			StartTime:  time.Unix(task.StartTime, 0),
+			StartTime:  time.Unix(startTime, 0),
 			ObservedAt: time.Now().UTC(),
 		}
 
 		if task.EndTime > 0 {
-			backupTask.EndTime = time.Unix(task.EndTime, 0)
-			backupTask.GuestTimingRecorded = vmid > 0 && task.StartTime > 0 && task.EndTime > task.StartTime
+			backupTask.EndTime = time.Unix(endTime, 0)
+			backupTask.GuestTimingRecorded = vmid > 0 && startTime > 0 && endTime > startTime
 		}
 
 		backupTasks = append(backupTasks, backupTask)

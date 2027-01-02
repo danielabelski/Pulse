@@ -451,9 +451,23 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 				ClusterName:      clusterName,
 				ClusterEndpoints: clusterEndpoints,
 			}
+			// A merge replaces the same list as edits do, so it takes its turn
+			// with them.
+			release := func() {}
+			if persistence := h.getPersistence(r.Context()); persistence != nil {
+				releaseEdit, err := h.acquireNodeEdit(r.Context(), persistence.DataDir())
+				if err != nil {
+					return
+				}
+				release = releaseEdit
+			}
 			for i := range h.getConfig(r.Context()).PVEInstances {
 				existingInstance := &h.getConfig(r.Context()).PVEInstances[i]
 				if config.PVEClusterInstancesShareIdentity(*existingInstance, candidateCluster) {
+					defer release()
+					// Edit a copy: the running list changes only once it is saved.
+					merged := copyPVEInstances(h.getConfig(r.Context()).PVEInstances)
+					existingInstance = &merged[i]
 					if isSetupKeyRequest(r) {
 						http.Error(w, pveNodeAlreadyMonitoredMessage, http.StatusConflict)
 						return
@@ -493,10 +507,15 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 
 					// Save the updated configuration
 					if h.getPersistence(r.Context()) != nil {
-						h.normalizePVEConfigState(r.Context())
-						if err := h.getPersistence(r.Context()).SaveNodesConfig(h.getConfig(r.Context()).PVEInstances, h.getConfig(r.Context()).PBSInstances, h.getConfig(r.Context()).PMGInstances); err != nil {
-							log.Warn().Err(err).Msg("Failed to persist cluster endpoint merge")
+						toSave := normalizedPVEInstances(merged)
+						if err := h.getPersistence(r.Context()).SaveNodesConfig(toSave, h.getConfig(r.Context()).PBSInstances, h.getConfig(r.Context()).PMGInstances); err != nil {
+							log.Error().Err(err).Msg("Failed to persist cluster endpoint merge")
+							http.Error(w, "Failed to save configuration", http.StatusInternalServerError)
+							return
 						}
+						config.Mu.Lock()
+						h.getConfig(r.Context()).PVEInstances = toSave
+						config.Mu.Unlock()
 					}
 
 					// Reload the monitor to pick up the updated endpoints
@@ -517,6 +536,7 @@ func (h *ConfigHandlers) handleAddNode(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			release()
 		}
 
 		if isCluster {
@@ -2154,6 +2174,7 @@ func (h *ConfigHandlers) handleUpdateNode(w http.ResponseWriter, r *http.Request
 	// Alert overrides are stored separately from node configuration
 	// and must be explicitly preserved during node updates
 	if h.getMonitor(r.Context()) != nil {
+		unlockConfigEdits := h.getMonitor(r.Context()).GetAlertManager().LockConfigEdits()
 		// Load current alert configuration to preserve overrides
 		alertConfig, err := h.getPersistence(r.Context()).LoadAlertConfig()
 		if err == nil && alertConfig != nil {
@@ -2183,6 +2204,7 @@ func (h *ConfigHandlers) handleUpdateNode(w http.ResponseWriter, r *http.Request
 				Str("nodeType", nodeType).
 				Msg("Preserved alert overrides after node update")
 		}
+		unlockConfigEdits()
 	}
 
 	// Reload monitor with new configuration

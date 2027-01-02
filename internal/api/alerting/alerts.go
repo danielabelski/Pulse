@@ -56,6 +56,15 @@ type ConfigPersistence interface {
 	SaveAlertConfig(alerts.AlertConfig) error
 }
 
+// lockConfigEdits keeps the monitor's own configuration writers out of a change
+// until it is saved.
+func lockConfigEdits(manager AlertManager) (unlock func()) {
+	if locker, ok := manager.(interface{ LockConfigEdits() func() }); ok {
+		return locker.LockConfigEdits()
+	}
+	return func() {}
+}
+
 type alertIntentPolicyManager interface {
 	GetIntentPolicies() alerts.AlertIntentPolicyDocument
 	LoadIntentPolicies(alerts.AlertIntentPolicyDocument) error
@@ -90,6 +99,7 @@ type AlertHandlers struct {
 	stateMu        sync.RWMutex
 	intentPolicyMu sync.Mutex
 	configSaveMu   sync.Mutex
+	deadManSaveMu  sync.Mutex
 	mtMonitor      *monitoring.MultiTenantMonitor
 	defaultMonitor AlertMonitor
 	wsHub          *websocket.Hub
@@ -301,6 +311,10 @@ func (h *AlertHandlers) UpdateDeadManConfig(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
+	// One save at a time: an unchanged save writes back the URL it reads here,
+	// which must not replace one that another save stored in between.
+	h.deadManSaveMu.Lock()
+	defer h.deadManSaveMu.Unlock()
 	pingURL := strings.TrimSpace(request.PingURL)
 	if pingURL == deadManRedactedPingURL {
 		pingURL = monitor.DeadManConfig().PingURL
@@ -359,6 +373,7 @@ func (h *AlertHandlers) UpdateAlertConfig(w http.ResponseWriter, r *http.Request
 	if monitor == nil {
 		return
 	}
+	defer lockConfigEdits(monitor.GetAlertManager())()
 	wasDelivering := deliversAlerts(monitor.GetAlertManager().GetConfig())
 	updatedConfig, err := monitor.GetAlertManager().ApplyConfigUpdate(body)
 	if errors.Is(err, alerts.ErrConfigSnapshot) {
@@ -421,6 +436,7 @@ func (h *AlertHandlers) ActivateAlerts(w http.ResponseWriter, r *http.Request) {
 	if monitor == nil {
 		return
 	}
+	defer lockConfigEdits(monitor.GetAlertManager())()
 	config := monitor.GetAlertManager().GetConfig()
 
 	// Check if already active

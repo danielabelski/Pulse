@@ -618,6 +618,47 @@ describe('GuestRow', () => {
       ]);
     });
 
+    it('keeps the pressed sparkline until release when the press takes focus from the row', () => {
+      renderGuestRow({
+        guest: makeGuest({ name: 'focused-vm' }),
+        visibleColumnIds: ['name', 'cpu'],
+        metricDisplayMode: 'bars',
+        onClick: vi.fn(),
+        metricHistory: {
+          getGuestMetricSeries: (_guest, metric) => [
+            {
+              id: metric,
+              label: metric,
+              color: '#8b5cf6',
+              points: [
+                { timestamp: 1, value: 10 },
+                { timestamp: 2, value: 25 },
+              ],
+            },
+          ],
+          getNodeMetricSeries: () => [],
+        },
+      });
+      const row = screen.getByText('focused-vm').closest('tr')!;
+      const toggle = within(row).getByRole('button', { name: /focused-vm/ });
+      toggle.focus();
+      fireEvent.pointerEnter(row, { pointerType: 'mouse' });
+      const pressed = screen.getByTestId('metric-mini-sparkline');
+
+      // A browser sends no click when the pressed element is gone by the release.
+      fireEvent.pointerDown(pressed, { pointerType: 'mouse' });
+      toggle.blur();
+      expect(pressed).toBeInTheDocument();
+      fireEvent.pointerUp(pressed, { pointerType: 'mouse' });
+
+      fireEvent.pointerLeave(row, { pointerType: 'mouse' });
+      expect(pressed).not.toBeInTheDocument();
+      toggle.focus();
+      expect(screen.getByTestId('metric-mini-sparkline')).toBeInTheDocument();
+      toggle.blur();
+      expect(screen.queryByTestId('metric-mini-sparkline')).not.toBeInTheDocument();
+    });
+
     it('swaps Net I/O and Disk I/O readouts into the row history lens', () => {
       renderGuestRow({
         guest: makeGuest({ name: 'io-lens-vm', networkIn: 2048, networkOut: 4096 }),
@@ -2028,12 +2069,12 @@ describe('GuestRow', () => {
   });
 
   describe('row classes and alert styling', () => {
-    it('applies opacity-60 when guest is not running', () => {
+    it('applies last-known-reading when guest is not running', () => {
       const { container } = renderGuestRow({
         guest: makeGuest({ status: 'stopped' }),
       });
       const tr = container.querySelector('tr');
-      expect(tr?.className).toContain('opacity-60');
+      expect(tr?.className).toContain('last-known-reading');
     });
 
     it('does not apply opacity when guest is running', () => {
@@ -2041,7 +2082,7 @@ describe('GuestRow', () => {
         guest: makeGuest({ status: 'running' }),
       });
       const tr = container.querySelector('tr');
-      expect(tr?.className).not.toContain('opacity-60');
+      expect(tr?.className).not.toContain('last-known-reading');
     });
 
     it('applies expanded styling when isExpanded is true', () => {

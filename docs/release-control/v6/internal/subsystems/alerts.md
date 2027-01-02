@@ -542,6 +542,10 @@ without rewriting the recovery files or changing their retirement state. JSON
 recovery and event-log authority remain unchanged. Array-capacity evidence is not
 whole-process RSS or attribution of a reported installation's memory growth.
 
+Clearing the history waits for a save in progress before it removes the
+files, so that save cannot put the cleared rows back
+(`history_clear_save_test.go`).
+
 
 ### Webhook list changes share the editor's acknowledged writer
 
@@ -5306,6 +5310,10 @@ Clearing an alert through the canonical alerts runtime must remove both legacy
 public-id tracking and canonical-state acknowledgement records so old aliases
 cannot keep an alert acknowledged after the canonical alert has been removed.
 
+The analysis callback for an offline Docker host gets a copy made under the
+manager lock, because the alert is already listed and can be acknowledged at
+that moment (`docker_offline_callback_test.go`).
+
 ### Operational Trust writable lifecycle
 
 `internal/alerts/active_lifecycle.go` is the single writable owner for
@@ -7367,6 +7375,17 @@ Proof: `useNotificationDeliveryHealth.test.tsx`.
 - Removed duplicate `ThresholdConfig`/pointer-cloning helpers in `internal/alerts/config_runtime.go` in favor of `alertconfig.ThresholdConfig.Clone()`, `BackupAlertConfig.Clone()`, and generic `clonePtr`/`copyPtr`, and consolidated `applyGlobalOfflineSettingsLocked` into a single pass over `m.activeAlerts` (net `-25` production Go lines).
 - Verified by `TestInterruptAllRuns`, `TestGlobalDisableBetweenPollsInterruptsPendingActivationAndRecoveryRuns`, `TestDiskHealthWearoutGapInterruptsRecoveryConfirmations`, `TestUnifiedProviderIncidentMissingResourceRestartsRecoveryRun`, `TestDockerMuteAndRemovalClearIntentPending`, and the full `internal/alerts/...` `-race` suite.
 
+Metric evaluation checks the global setting again once it holds the manager
+lock, as lifecycle and stateful evaluation do. A reading that was being
+evaluated when alerts were turned off therefore opens no alert
+(`disable_during_evaluation_test.go`).
+
+The hourly tracking cleanup also drops what the reducer remembers about closed
+incidents (`reducer.State.PruneClosed`): acknowledgements after 24 hours, and
+resolved occurrences once they are older than the 30-day history, so the same
+occurrence can still reopen its history row
+(`reducer_record_retention_test.go`).
+
 ### The Alerts page holds Actions (23 December 2026)
 
 `pages/Alerts.tsx` lists Actions beside Overview and History and draws its
@@ -7568,6 +7587,17 @@ Proof: `TestInstallerCopiesDoNotFollowPlantedLinks`,
 that Patrol's rounds use the same one. When an alert opens or clears is unchanged.
 Proof: `internal/ai/patrol_rounds_test.go`.
 
+### Override migration waits for a settings save (1 January 2027)
+
+Each inventory round moves alert overrides to the key of a recreated container
+and saves the whole configuration. It now leaves that for the next round while
+somebody saves or activates alert settings, edits a connection or imports a
+backup, and those wait for a migration that has begun, so neither saves the
+settings from before the other's change. `LockConfigEdits` is taken before every
+other lock of the alert manager and held through the save. Proof:
+`TestAlertIdentityMigrationLeavesASettingsSaveAlone` and
+`TestAlertConfigChangesHoldTheEditLockUntilSaved`.
+
 ### Unread guests, override-only backup ages and quarantine growth (30 December 2026)
 
 - A guest whose status is `unknown` keeps its open CPU, memory and disk alerts. Its pending
@@ -7584,3 +7614,19 @@ Proof: `internal/ai/patrol_rounds_test.go`.
 Proof: `internal/alerts/silent_recovery_test.go`, `TestBackupAlertFromOverrideAlone`,
 `TestLoadAlertConfigWithoutActivationStateStaysActive`,
 `TestLoadAlertConfigKeepsChosenGuestIOThresholds`.
+
+### A Podman job that ends at once counts as finished (1 January 2027)
+
+Podman notes a start only after its start command returns, so an instant job can finish, on paper,
+before it started. `internal/alerts/docker.go` allows five seconds of that, and such a job no longer
+alerts as stopped. A Docker report without containers holds their open alerts as an awaited host
+does. No alert type or threshold is added.
+Proof: `TestDockerContainerStateLeavesInstantPodmanJobsAlone`,
+`TestApplyDockerReportWithoutInventoryHoldsContainerAlerts`.
+
+### A false bad-sector alert closes once the agent is updated (1 January 2027)
+
+An updated agent leaves out the uncorrectable count of a drive that uses that attribute for
+something else. `hostSMARTRiskReasonObserved` in `internal/alerts/host.go` takes power-on hours from
+the same table as proof that the drive was read, so the alert raised for it closes. No alert type or
+threshold changes. Proof: `TestCheckHostClosesFalseUncorrectableAlertAfterAgentUpdate`.

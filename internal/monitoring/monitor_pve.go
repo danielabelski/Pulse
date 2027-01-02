@@ -490,12 +490,15 @@ func (m *Monitor) retryPVEPortFallback(ctx context.Context, instanceName string,
 	m.discardPVEBackupTaskCacheLocked(instanceName)
 	m.pveClients[instanceName] = fallbackClient
 
-	// Update in-memory config so subsequent polls build clients against the working port.
-	if m.config != nil {
-		useFallback(m.config.PVEInstances)
-	}
 	m.mu.Unlock()
 	m.pveGuestPublicationMu.Unlock()
+
+	// Update in-memory config so subsequent polls build clients against the working port.
+	m.EditConfig(func() {
+		if m.config != nil {
+			useFallback(m.config.PVEInstances)
+		}
+	})
 
 	// Persist to disk so restarts keep the working endpoint.
 	if err := m.updateSavedPVEInstances(useFallback); err != nil {
@@ -2021,8 +2024,9 @@ func (m *Monitor) pollPVEInstance(ctx context.Context, instanceName string, clie
 			}
 		}()
 	}
+	ctx, reads := withPVEPollReads(ctx)
 	defer func() {
-		m.recordTaskResult(InstanceTypePVE, instanceName, pollErr)
+		m.recordTaskOutcome(InstanceTypePVE, instanceName, pollErr, reads.failure())
 	}()
 
 	// Check if context is cancelled

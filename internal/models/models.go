@@ -2071,6 +2071,8 @@ type KubernetesPod struct {
 	// a known node denominator. These flags belong to this report only.
 	UsageCPUPercentValid    bool `json:"-"`
 	UsageMemoryPercentValid bool `json:"-"`
+	// NetworkSampledAt is when the kubelet read the network counters, or zero.
+	NetworkSampledAt time.Time `json:"-"`
 }
 
 func (p KubernetesPod) NormalizeCollections() KubernetesPod {
@@ -2103,6 +2105,8 @@ type KubernetesDeployment struct {
 	ReadyReplicas      int32             `json:"readyReplicas,omitempty"`
 	AvailableReplicas  int32             `json:"availableReplicas,omitempty"`
 	ObservedGeneration int64             `json:"observedGeneration,omitempty"`
+	Reason             string            `json:"reason,omitempty"`
+	Message            string            `json:"message,omitempty"`
 	Labels             map[string]string `json:"labels,omitempty"`
 }
 
@@ -2231,6 +2235,7 @@ type KubernetesJob struct {
 	UID                string            `json:"uid"`
 	Name               string            `json:"name"`
 	Namespace          string            `json:"namespace"`
+	Phase              string            `json:"phase,omitempty"`
 	DesiredCompletions int32             `json:"desiredCompletions,omitempty"`
 	Succeeded          int32             `json:"succeeded,omitempty"`
 	Failed             int32             `json:"failed,omitempty"`
@@ -2374,6 +2379,7 @@ type KubernetesPersistentVolumeClaim struct {
 	Name           string            `json:"name"`
 	Namespace      string            `json:"namespace"`
 	Phase          string            `json:"phase,omitempty"`
+	Reason         string            `json:"reason,omitempty"`
 	StorageClass   string            `json:"storageClass,omitempty"`
 	RequestedBytes int64             `json:"requestedBytes,omitempty"`
 	CapacityBytes  int64             `json:"capacityBytes,omitempty"`
@@ -2646,6 +2652,8 @@ type KubernetesHorizontalPodAutoscaler struct {
 	CurrentReplicas int32             `json:"currentReplicas,omitempty"`
 	DesiredReplicas int32             `json:"desiredReplicas,omitempty"`
 	MetricTypes     []string          `json:"metricTypes,omitempty"`
+	Reason          string            `json:"reason,omitempty"`
+	Message         string            `json:"message,omitempty"`
 	CreatedAt       time.Time         `json:"createdAt,omitempty"`
 	Labels          map[string]string `json:"labels,omitempty"`
 }
@@ -5376,6 +5384,21 @@ func (s *State) SetDockerHostStatus(hostID, status string) bool {
 	return changed
 }
 
+// SetDockerHostIdentityConflict records that several machines report as one
+// Docker host, without touching the readings of the report that was accepted.
+func (s *State) SetDockerHostIdentityConflict(hostID string, conflict *DockerHostIdentityConflict) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.DockerHosts {
+		if s.DockerHosts[i].ID == hostID {
+			s.DockerHosts[i].IdentityConflict = cloneDockerHostIdentityConflict(conflict)
+			s.LastUpdate = time.Now()
+			return
+		}
+	}
+}
+
 // SetDockerHostHidden updates the hidden status of a docker host and returns the updated host.
 func (s *State) SetDockerHostHidden(hostID string, hidden bool) (DockerHost, bool) {
 	s.mu.Lock()
@@ -6188,6 +6211,21 @@ func (s *State) SetHostStatus(hostID, status string) bool {
 	return false
 }
 
+// SetHostIdentityConflict records that several machines report as one host,
+// without touching the readings of the report that was accepted.
+func (s *State) SetHostIdentityConflict(hostID string, conflict *HostIdentityConflict) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.Hosts {
+		if s.Hosts[i].ID == hostID {
+			s.Hosts[i].IdentityConflict = cloneHostIdentityConflict(conflict)
+			s.LastUpdate = time.Now()
+			return
+		}
+	}
+}
+
 // ExpireHostTelemetry marks a host offline and clears transient operation
 // claims that cannot remain authoritative after the reporting lease expires.
 // Static topology and health counters remain available as last-known context.
@@ -6478,6 +6516,46 @@ func (s *State) PBSInstanceByID(instanceID string) (PBSInstance, bool) {
 		}
 	}
 	return PBSInstance{}, false
+}
+
+// PMGInstanceByID returns a copy of the last stored reading of a PMG instance.
+func (s *State) PMGInstanceByID(instanceID string) (PMGInstance, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, instance := range s.PMGInstances {
+		if instance.ID == instanceID {
+			return clonePMGInstance(instance), true
+		}
+	}
+	return PMGInstance{}, false
+}
+
+// RemovePBSInstance removes the PBS instance with the given connection name.
+func (s *State) RemovePBSInstance(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]PBSInstance, 0, len(s.PBSInstances))
+	for _, instance := range s.PBSInstances {
+		if instance.Name != name {
+			kept = append(kept, instance)
+		}
+	}
+	s.PBSInstances = kept
+	s.LastUpdate = time.Now()
+}
+
+// RemovePMGInstance removes the PMG instance with the given connection name.
+func (s *State) RemovePMGInstance(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]PMGInstance, 0, len(s.PMGInstances))
+	for _, instance := range s.PMGInstances {
+		if instance.Name != name {
+			kept = append(kept, instance)
+		}
+	}
+	s.PMGInstances = kept
+	s.LastUpdate = time.Now()
 }
 
 // UpdatePMGInstances replaces the entire PMG instance list

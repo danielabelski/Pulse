@@ -4,14 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/rcourtman/pulse-go-rewrite/internal/recovery"
+	kubernetesmapper "github.com/rcourtman/pulse-go-rewrite/internal/recovery/mapper/kubernetes"
 	truenasmapper "github.com/rcourtman/pulse-go-rewrite/internal/recovery/mapper/truenas"
 	"github.com/rcourtman/pulse-go-rewrite/internal/truenas"
 	"github.com/rcourtman/pulse-go-rewrite/internal/unifiedresources"
+	agentsk8s "github.com/rcourtman/pulse-go-rewrite/pkg/agents/kubernetes"
 )
 
 func TestNormalizeLimitAndPageUseSharedListBounds(t *testing.T) {
@@ -566,6 +569,16 @@ func TestStore_OpenMigratesLegacySchemaMissingItemType(t *testing.T) {
 	}
 	if rollups[0].Display == nil || rollups[0].Display.ItemType != "pvc" {
 		t.Fatalf("ListRollups() display = %#v, want item type pvc", rollups[0].Display)
+	}
+
+	// The offset of such a page overflows, and a negative offset reads from the
+	// first row.
+	past := recovery.ListPointsOptions{Page: math.MaxInt/50 + 2, Limit: 50}
+	if points, total, err := store.ListPoints(context.Background(), past); err != nil || total != 1 || len(points) != 0 {
+		t.Fatalf("ListPoints() past the end = %d of %d, %v, want none of 1", len(points), total, err)
+	}
+	if rollups, total, err := store.ListRollups(context.Background(), past); err != nil || total != 1 || len(rollups) != 0 {
+		t.Fatalf("ListRollups() past the end = %d of %d, %v, want none of 1", len(rollups), total, err)
 	}
 }
 
@@ -1903,5 +1916,39 @@ func TestLoadHistoricalProxmoxPBSGuestIdentitiesAmbiguity(t *testing.T) {
 	got, exists := looseIdentities[uniqLoose]
 	if !exists || got.subjectResourceID != ridUnique || got.subjectRef == nil || got.subjectRef.Class != "pve2" {
 		t.Fatalf("unique loose identity = %+v (exists=%v), want newest rid %q with class pve2", got, exists, ridUnique)
+	}
+}
+
+// A backup that was seen running and then finished is one backup.
+func TestStore_VeleroBackupFinishesItsRunningRecord(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "recovery.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	completed := time.Now().UTC().Truncate(time.Second)
+	started := completed.Add(-10 * time.Minute)
+	for _, backup := range []agentsk8s.VeleroBackup{
+		{UID: "u", Name: "daily", Namespace: "velero", Phase: "InProgress", StartedAt: &started},
+		{UID: "u", Name: "daily", Namespace: "velero", Phase: "Completed", StartedAt: &started, CompletedAt: &completed},
+	} {
+		points := kubernetesmapper.FromKubernetesRecoveryReport(
+			agentsk8s.ClusterInfo{ID: "c"},
+			&agentsk8s.RecoveryReport{VeleroBackups: []agentsk8s.VeleroBackup{backup}},
+		)
+		if err := s.UpsertPoints(ctx, points); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	points, total, err := s.ListPoints(ctx, recovery.ListPointsOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || points[0].Outcome != recovery.OutcomeSuccess {
+		t.Fatalf("stored %d points %+v, want the one finished backup", total, points)
 	}
 }

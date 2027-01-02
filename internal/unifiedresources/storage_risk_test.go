@@ -3,6 +3,7 @@ package unifiedresources
 import (
 	"testing"
 
+	"github.com/rcourtman/pulse-go-rewrite/internal/models"
 	"github.com/rcourtman/pulse-go-rewrite/internal/storagehealth"
 )
 
@@ -98,5 +99,25 @@ func TestStorageStatus_HealthyRisk(t *testing.T) {
 	got := StorageStatus(StatusOnline, risk)
 	if got != StatusOnline {
 		t.Errorf("healthy risk should preserve base, got %q", got)
+	}
+}
+
+// --- md0/md1 on ordinary Linux ---
+
+// Only a NAS vendor keeps system partitions on md0 and md1. On any other host
+// they are ordinary arrays whose failure must reach the machine's own status.
+func TestDegradedMD0ReachesGenericHostStatus(t *testing.T) {
+	t.Parallel()
+	raid := []models.HostRAIDArray{{
+		Device: "/dev/md0", Level: "raid1", State: "clean, degraded",
+		RequiredDevices: 2, TotalDevices: 1, ActiveDevices: 1, WorkingDevices: 1,
+	}}
+	resource, _ := resourceFromHost(models.Host{ID: "h1", Hostname: "nas", OSName: "debian", Status: "online", RAID: raid})
+	if resource.Agent.StorageRisk == nil || resource.Agent.StorageRisk.Level != storagehealth.RiskCritical {
+		t.Fatalf("storage risk = %+v, want critical", resource.Agent.StorageRisk)
+	}
+	resource, _ = resourceFromHost(models.Host{ID: "h2", Hostname: "nas", OSName: "Synology DSM", Status: "online", RAID: raid})
+	if risk := resource.Agent.StorageRisk; risk != nil && risk.Level != storagehealth.RiskHealthy {
+		t.Fatalf("Synology system array raised host risk %+v", risk)
 	}
 }

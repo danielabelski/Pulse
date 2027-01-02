@@ -3279,8 +3279,10 @@ artifact-selection behaviour.
    `pulse-control-plane provider-msp backup create`, `backup verify`, and
    `backup restore` must
    create a Stripe-free recovery archive outside the live
-   control-plane/tenant source trees, snapshot SQLite control-plane databases
-   through an online backup path, include tenant runtime directories for all
+   control-plane/tenant source trees, snapshot SQLite control-plane and
+   client databases through an online backup path because client runtimes keep
+   running (a client database that cannot be snapshotted is copied as it is,
+   with a warning), include tenant runtime directories for all
    non-deleted registry workspaces, include the signed MSP license file when
    the plan source is license-backed, verify the manifest, tenant registry
    snapshot, license artifact, and tenant runtime directories, and fail closed
@@ -3299,6 +3301,10 @@ artifact-selection behaviour.
    half-written tree behind hands the operator a control plane that looks
    bootable and forces the retry through the replace gate again; the failure
    must instead clear the restore targets it wrote and say so in the error.
+   `backup verify` applies the same entry rules as restore, so an archive that
+   restore would refuse fails before the replace gate deletes anything. Relative
+   links inside one client's directory are restored after every file is in
+   place; any other link, hard link or device entry is refused.
 6. `internal/cloudcp/provider_msp_recovery.go` shared with `cloud-paid`: provider-hosted MSP failed-workspace recovery is both a cloud-paid license/account/runtime continuity boundary and a deployment-installability recovery artifact boundary.
    `pulse-control-plane provider-msp recover` must offer a dry-run plan and an
    explicit execution path for failed, stuck provisioning, and unhealthy active
@@ -5425,7 +5431,7 @@ signatures. Every production SignPath request remains gated on manual approval
 in the SignPath UI by an authorized approver and exact `signtool` / signer
 subject verification before candidate assembly.
 
-- Unattended Pulse Pro updates (2026-11-30): Activated Pulse Pro systemd and Proxmox VE installations now support opt-in overnight in-app updates via `internal/updates/pro_auto_update.go` (02:00 to 06:00 local time with deterministic per-install jitter, durable state and failed-version suppression in `<DataPath>/pro-auto-update-state.json`, and startup reconciliation via `ReconcilePendingProAutoUpdate`). `ApplyUpdate` pins `ExpectedVersion`, enforces `RejectMajorUpgrade`, acquires the shared installation-directory `flock` (`internal/updates/install_lock_unix.go`) also used by `RollbackToBackup` and `scripts/pulse-auto-update.sh`, verifies the `Pulse Pro ` version prefix in `selfTestNewBinaryWithOptions`, runs `PreApplyCheck` before backup or binary replacement, and hands off restart through `SetRestartHook` into `pkg/server/server.go`'s graceful shutdown drain while keeping operation admission closed. `PULSE_DISABLE_AUTO_UPDATE` acts as a server-side and script-side host veto.
+- Unattended Pulse Pro updates (2026-11-30): Activated Pulse Pro systemd and Proxmox VE installations now support opt-in overnight in-app updates via `internal/updates/pro_auto_update.go` (02:00 to 06:00 local time with deterministic per-install jitter, durable state and failed-version suppression in `<DataPath>/pro-auto-update-state.json`, and startup reconciliation via `ReconcilePendingProAutoUpdate`). `ApplyUpdate` pins `ExpectedVersion`, enforces `RejectMajorUpgrade`, acquires the shared installation-directory `flock` (`internal/updates/install_lock_unix.go`) also used by `RollbackToBackup` and `scripts/pulse-auto-update.sh`, verifies the `Pulse Pro ` version prefix in `selfTestNewBinaryWithOptions`, runs `PreApplyCheck` before backup or binary replacement, and hands off restart through `SetRestartHook` into `pkg/server/server.go`'s graceful shutdown drain while keeping operation admission closed. `PULSE_DISABLE_AUTO_UPDATE` acts as a server-side and script-side host veto. Both unattended updaters skip a version that `update-history.jsonl` records a successful rollback from, until a newer release ships.
 
 ### Opt-in Preview channel automatic updates and host capability detection (30 November 2026)
 

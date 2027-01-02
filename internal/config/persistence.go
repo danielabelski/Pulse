@@ -621,8 +621,12 @@ func (c *ConfigPersistence) writeConfigBackupLocked(path string, data []byte, pe
 // hold. A missing file means a concurrent loader already moved it aside; that
 // counts as preserved.
 func (c *ConfigPersistence) preserveCorruptConfigFileLocked(path string) error {
+	return preserveCorruptFile(c.fs, path)
+}
+
+func preserveCorruptFile(fs FileSystem, path string) error {
 	preservedPath := path + ".corrupt-" + time.Now().UTC().Format("20060102-150405")
-	if err := c.fs.Rename(path, preservedPath); err != nil {
+	if err := fs.Rename(path, preservedPath); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
@@ -644,7 +648,11 @@ func saveJSON[T any](c *ConfigPersistence, filePath string, data T, encrypt bool
 func saveJSONWithLimit[T any](c *ConfigPersistence, filePath string, data T, encrypt bool, maxBytes int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return saveJSONWithLimitLocked(c, filePath, data, encrypt, maxBytes)
+}
 
+// saveJSONWithLimitLocked is saveJSONWithLimit for a caller that holds c.mu.
+func saveJSONWithLimitLocked[T any](c *ConfigPersistence, filePath string, data T, encrypt bool, maxBytes int64) error {
 	jsonData, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config data for %s: %w", filePath, err)
@@ -745,7 +753,12 @@ func loadSliceWithMode[T any](c *ConfigPersistence, filePath string, decrypt boo
 		c.mu.Lock()
 		defer c.mu.Unlock()
 	}
+	return loadSliceLocked[T](c, filePath, decrypt, readOnly)
+}
 
+// loadSliceLocked is loadSliceWithMode for a caller that holds c.mu, for
+// writing unless readOnly.
+func loadSliceLocked[T any](c *ConfigPersistence, filePath string, decrypt bool, readOnly bool) ([]T, error) {
 	data, err := readLimitedRegularFileFS(c.fs, filePath, maxConfigSliceFileSizeBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1030,11 +1043,38 @@ func (c *ConfigPersistence) LoadVMwareConfigReadOnly() ([]VMwareVCenterInstance,
 // SaveAvailabilityTargets persists agentless availability target configuration
 // to encrypted storage.
 func (c *ConfigPersistence) SaveAvailabilityTargets(targets []AvailabilityTarget) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.saveAvailabilityTargetsLocked(targets)
+}
+
+// UpdateAvailabilityTargets changes the saved checks in one step, so that two
+// edits at once cannot each write back the list they loaded. Operators and the
+// background link migration both edit this list. change runs under the
+// persistence lock: it must not do I/O or take other locks. Its error is
+// returned and nothing is saved.
+func (c *ConfigPersistence) UpdateAvailabilityTargets(change func([]AvailabilityTarget) ([]AvailabilityTarget, error)) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	targets, err := loadSliceLocked[AvailabilityTarget](c, c.availabilityFile, true, false)
+	if err != nil {
+		return err
+	}
+	for i := range targets {
+		targets[i] = NormalizeAvailabilityTarget(targets[i])
+	}
+	if targets, err = change(targets); err != nil {
+		return err
+	}
+	return c.saveAvailabilityTargetsLocked(targets)
+}
+
+func (c *ConfigPersistence) saveAvailabilityTargetsLocked(targets []AvailabilityTarget) error {
 	normalized := make([]AvailabilityTarget, 0, len(targets))
 	for _, target := range targets {
 		normalized = append(normalized, NormalizeAvailabilityTarget(target))
 	}
-	return saveJSONWithLimit(c, c.availabilityFile, normalized, true, maxConfigSliceFileSizeBytes)
+	return saveJSONWithLimitLocked(c, c.availabilityFile, normalized, true, maxConfigSliceFileSizeBytes)
 }
 
 // LoadAvailabilityTargets loads agentless availability target configuration
@@ -1511,12 +1551,37 @@ func (c *ConfigPersistence) SaveAlertConfig(config alerts.AlertConfig) error {
 	if int64(len(data)) > maxConfigSliceFileSizeBytes {
 		return fmt.Errorf("%w: encoded alert config is %d bytes (limit %d)", ErrFileTooLarge, len(data), maxConfigSliceFileSizeBytes)
 	}
+	if c.tx == nil {
+		if err := c.keepUnloadableAlertFileLocked(); err != nil {
+			return fmt.Errorf("persist alert config: %w", err)
+		}
+	}
 	if err := c.writeConfigFileLocked(c.alertFile, data, 0600); err != nil {
 		return fmt.Errorf("persist alert config: %w", err)
 	}
 
 	log.Info().Str("file", c.alertFile).Msg("Alert configuration saved")
 	return nil
+}
+
+// keepUnloadableAlertFileLocked stops a save from replacing an alerts.json
+// that was never loaded. Pulse then runs on default alert settings, and its
+// own alert identity migration saves those within seconds of starting, so the
+// thresholds and overrides in the old file would be gone without anyone having
+// changed a setting. Caller must hold c.mu.
+func (c *ConfigPersistence) keepUnloadableAlertFileLocked() error {
+	existing, err := readLimitedRegularFileFS(c.fs, c.alertFile, maxConfigSliceFileSizeBytes)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("existing alert configuration cannot be read, refusing to replace it: %w", err)
+	}
+	var loaded alerts.AlertConfig
+	if len(existing) == 0 || json.Unmarshal(alerts.MigrateLegacyHostKeys(existing), &loaded) == nil {
+		return nil
+	}
+	return c.preserveCorruptConfigFileLocked(c.alertFile)
 }
 
 // backfillLegacyAlertFields fills in alert settings that raw, the JSON config was
@@ -2288,6 +2353,15 @@ func (c *ConfigPersistence) saveNodesConfigLocked(pveInstances []PVEInstance, pb
 		}
 	}
 
+	// A file that cannot be read (wrong owner, disk error) started Pulse with an
+	// empty list, so the connections in it are missing here. No backup can be made
+	// of it either. An import replaces the list on purpose.
+	if c.tx == nil {
+		if _, err := c.fs.ReadFile(c.nodesFile); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("the saved connections cannot be read, refusing to replace them: %w", err)
+		}
+	}
+
 	config := NodesConfig{
 		PVEInstances: pveInstances,
 		PBSInstances: pbsInstances,
@@ -2969,6 +3043,15 @@ func (c *ConfigPersistence) saveSystemSettingsLocked(settings SystemSettings, cl
 	return nil
 }
 
+// savedSSOConfig is sso.enc as it is on disk. LegacyOIDCImported records that v6
+// saved the file, so it is newer than any oidc.enc beside it, whatever the file
+// times say. v5 drops the mark when it writes the file again. It belongs to the
+// file alone, not to the settings that are exported or compared.
+type savedSSOConfig struct {
+	*SSOConfig
+	LegacyOIDCImported bool `json:"legacyOidcImported,omitempty"`
+}
+
 // SaveSSOConfig stores SSO settings, encrypting them when a crypto manager is available.
 func (c *ConfigPersistence) SaveSSOConfig(settings *SSOConfig) error {
 	c.mu.Lock()
@@ -3000,7 +3083,7 @@ func (c *ConfigPersistence) SaveSSOConfig(settings *SSOConfig) error {
 		clone.DefaultProviderID = ""
 	}
 
-	data, err := json.Marshal(clone)
+	data, err := json.Marshal(savedSSOConfig{SSOConfig: clone, LegacyOIDCImported: true})
 	if err != nil {
 		return fmt.Errorf("marshal sso config: %w", err)
 	}
@@ -3053,8 +3136,8 @@ func (c *ConfigPersistence) loadSSOConfigLocked(allowLegacy, readOnly bool) (*SS
 	// A present file must contain a settings object. Decoding JSON null into a
 	// struct succeeds with a zero value, which would look like known-empty
 	// authority and could even be rewritten by the plaintext migration below.
-	var settings *SSOConfig
-	migratedPlaintext, _, err := loadEncryptedJSONLocked(c, c.ssoFile, &settings, "sso config")
+	var saved *savedSSOConfig
+	migratedPlaintext, _, err := loadEncryptedJSONLocked(c, c.ssoFile, &saved, "sso config")
 	if err != nil {
 		if os.IsNotExist(err) {
 			if allowLegacy {
@@ -3064,12 +3147,17 @@ func (c *ConfigPersistence) loadSSOConfigLocked(allowLegacy, readOnly bool) (*SS
 		}
 		return nil, err
 	}
-	if settings == nil {
+	if saved == nil {
 		return nil, errors.New("decode sso config: expected a settings object")
+	}
+	settings := saved.SSOConfig
+	if settings == nil {
+		settings = &SSOConfig{}
+		saved.SSOConfig = settings
 	}
 
 	if migratedPlaintext && !readOnly {
-		jsonData, err := json.Marshal(settings)
+		jsonData, err := json.Marshal(saved)
 		if err != nil {
 			return nil, fmt.Errorf("marshal sso config migration rewrite: %w", err)
 		}
@@ -3078,8 +3166,118 @@ func (c *ConfigPersistence) loadSSOConfigLocked(allowLegacy, readOnly bool) (*SS
 		}
 	}
 
+	if allowLegacy && !saved.LegacyOIDCImported {
+		settings = c.applyNewerLegacyOIDCConfigLocked(settings, readOnly)
+	}
+
 	log.Info().Str("file", c.ssoFile).Int("providers", len(settings.Providers)).Msg("SSO configuration loaded")
 	return settings, nil
+}
+
+// applyNewerLegacyOIDCConfigLocked refreshes the saved legacy provider from
+// oidc.enc when that file was written after sso.enc. Pulse v5.1 copied oidc.enc
+// into sso.enc at startup but kept signing users in from, and saving OIDC
+// changes to, oidc.enc alone, so its sso.enc can be out of date. v6
+// never writes oidc.enc, so anything saved in v6 is newer and stays as it is.
+// Every v6 save marks the file, because copying a data directory can reorder
+// the file times; they only decide for a file without the mark.
+func (c *ConfigPersistence) applyNewerLegacyOIDCConfigLocked(settings *SSOConfig, readOnly bool) *SSOConfig {
+	oidcInfo, err := c.fs.Stat(c.oidcFile)
+	if err != nil {
+		return settings
+	}
+	ssoInfo, err := c.fs.Stat(c.ssoFile)
+	if err != nil {
+		return settings
+	}
+	if !oidcInfo.ModTime().After(ssoInfo.ModTime()) {
+		return c.applyLegacyOIDCEnvLimitsLocked(settings, readOnly)
+	}
+
+	var legacy *OIDCConfig
+	if _, _, err := loadEncryptedJSONLocked(c, c.oidcFile, &legacy, "legacy oidc config"); err != nil || legacy == nil {
+		log.Warn().Err(err).Str("file", c.oidcFile).Msg("Legacy OIDC config is newer than the SSO configuration but could not be read; keeping the saved SSO configuration")
+		return settings
+	}
+	applyLegacyOIDCEnvOverrides(legacy)
+
+	updated := settings.Clone()
+	existing := updated.GetProvider(LegacyOIDCProviderID)
+	provider, ok := LegacyOIDCProviderFromConfig(legacy, "", false)
+	switch {
+	case ok && existing != nil:
+		// Presentation fields have no v5 equivalent; keep the saved ones.
+		provider.Name = existing.Name
+		provider.DisplayName = existing.DisplayName
+		provider.IconURL = existing.IconURL
+		provider.Priority = existing.Priority
+		*existing = *provider
+	case ok:
+		updated.Providers = append(updated.Providers, *provider)
+		if updated.DefaultProviderID == "" {
+			updated.DefaultProviderID = provider.ID
+		}
+	case existing != nil && existing.Enabled && !legacy.Enabled:
+		existing.Enabled = false
+	default:
+		return settings
+	}
+
+	c.saveLegacyOIDCImportLocked(updated, readOnly)
+	log.Info().Str("from", c.oidcFile).Str("to", c.ssoFile).Msg("Refreshed the SSO configuration from newer legacy OIDC settings")
+	return updated
+}
+
+// applyLegacyOIDCEnvLimitsLocked restores the OIDC_ALLOWED_* limits that v5
+// enforced from the environment and did not write to the copy it made in
+// sso.enc. They apply only while that copy is still what oidc.enc holds: a
+// provider that was changed in v6 keeps what was chosen there.
+func (c *ConfigPersistence) applyLegacyOIDCEnvLimitsLocked(settings *SSOConfig, readOnly bool) *SSOConfig {
+	existing := settings.GetProvider(LegacyOIDCProviderID)
+	if existing == nil || !existing.Enabled || existing.OIDC == nil {
+		return settings
+	}
+	var legacy *OIDCConfig
+	if _, _, err := loadEncryptedJSONLocked(c, c.oidcFile, &legacy, "legacy oidc config"); err != nil || legacy == nil {
+		log.Warn().Err(err).Str("file", c.oidcFile).Msg("Legacy OIDC config could not be read; limits set only by OIDC_ALLOWED_* variables are not applied")
+		return settings
+	}
+	copied, ok := LegacyOIDCProviderFromConfig(legacy, "", false)
+	if !ok || copied.OIDC.IssuerURL != strings.TrimSpace(existing.OIDC.IssuerURL) ||
+		copied.OIDC.ClientID != strings.TrimSpace(existing.OIDC.ClientID) ||
+		!slices.Equal(copied.AllowedGroups, existing.AllowedGroups) ||
+		!slices.Equal(copied.AllowedDomains, existing.AllowedDomains) ||
+		!slices.Equal(copied.AllowedEmails, existing.AllowedEmails) {
+		return settings
+	}
+	applyLegacyOIDCEnvOverrides(legacy)
+	if slices.Equal(legacy.AllowedGroups, copied.AllowedGroups) &&
+		slices.Equal(legacy.AllowedDomains, copied.AllowedDomains) &&
+		slices.Equal(legacy.AllowedEmails, copied.AllowedEmails) {
+		return settings
+	}
+
+	updated := settings.Clone()
+	provider := updated.GetProvider(LegacyOIDCProviderID)
+	provider.AllowedGroups = append([]string{}, legacy.AllowedGroups...)
+	provider.AllowedDomains = append([]string{}, legacy.AllowedDomains...)
+	provider.AllowedEmails = append([]string{}, legacy.AllowedEmails...)
+	c.saveLegacyOIDCImportLocked(updated, readOnly)
+	log.Info().Str("file", c.ssoFile).Msg("Applied the OIDC_ALLOWED_* limits from the environment to the migrated single sign-on provider")
+	return updated
+}
+
+func (c *ConfigPersistence) saveLegacyOIDCImportLocked(settings *SSOConfig, readOnly bool) {
+	if readOnly {
+		return
+	}
+	jsonData, err := json.Marshal(savedSSOConfig{SSOConfig: settings, LegacyOIDCImported: true})
+	if err == nil {
+		err = rewriteEncryptedJSONLocked(c, c.ssoFile, jsonData, "legacy oidc settings to sso config")
+	}
+	if err != nil {
+		log.Warn().Err(err).Str("file", c.ssoFile).Msg("Failed to save legacy OIDC settings to the SSO configuration; using them for this run")
+	}
 }
 
 func (c *ConfigPersistence) loadLegacyOIDCConfigAsSSOLocked(readOnly bool) (*SSOConfig, error) {
@@ -3095,6 +3293,7 @@ func (c *ConfigPersistence) loadLegacyOIDCConfigAsSSOLocked(readOnly bool) (*SSO
 		return nil, errors.New("decode legacy oidc config: expected a settings object")
 	}
 
+	applyLegacyOIDCEnvOverrides(legacy)
 	settings, ok := LegacyOIDCConfigToSSOConfig(legacy, "")
 	if !ok {
 		if legacy.Enabled {
@@ -3104,7 +3303,7 @@ func (c *ConfigPersistence) loadLegacyOIDCConfigAsSSOLocked(readOnly bool) (*SSO
 	}
 
 	if !readOnly {
-		jsonData, err := json.Marshal(settings)
+		jsonData, err := json.Marshal(savedSSOConfig{SSOConfig: settings, LegacyOIDCImported: true})
 		if err != nil {
 			return nil, fmt.Errorf("marshal legacy oidc migration: %w", err)
 		}
