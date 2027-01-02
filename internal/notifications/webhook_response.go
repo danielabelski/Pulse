@@ -232,7 +232,8 @@ func readWebhookResponse(resp *http.Response, service string) (*webhookHTTPResul
 	teamsSuccess := (service == "teams" || service == "teams-adaptive") && resp.StatusCode >= 200 && resp.StatusCode < 300
 	bodyRateLimit := (service == "telegram" || service == "discord") && resp.StatusCode == http.StatusTooManyRequests
 	var receiptLimit int64
-	receiptStatus := resp.StatusCode == http.StatusOK || (service == "pagerduty" && resp.StatusCode == http.StatusAccepted)
+	receiptStatus := (service == "pagerduty" && resp.StatusCode == http.StatusAccepted) ||
+		(service != "pagerduty" && resp.StatusCode == http.StatusOK)
 	if receiptStatus && resp.ContentLength > 0 &&
 		!resp.Uncompressed && resp.Header.Get("Content-Encoding") == "" {
 		receiptLimit = webhookReceiptLimit(service)

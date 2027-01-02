@@ -76,10 +76,6 @@ func TestWebhookShortResponseNeedsACompleteServiceReceipt(t *testing.T) {
 		{"prefix", "slack", "ok but failed"},
 		{"mattermost echo", "mattermost", `{"text":"ok"}`},
 		{"mattermost prefix", "mattermost", "ok but failed"},
-		{"pagerduty error", "pagerduty", `{"status":"error","message":"bad","dedup_key":"k1"}`},
-		{"pagerduty missing dedup", "pagerduty", `{"status":"success","message":"Event processed"}`},
-		{"pagerduty with errors", "pagerduty", `{"status":"success","dedup_key":"k1","errors":["bad"]}`},
-		{"pagerduty duplicate", "pagerduty", `{"status":"error","status":"success","dedup_key":"k1"}`},
 		{"no body", "discord", ""},
 		{"no contract", "generic", "ok"},
 		{"other API", "apprise", `{"success":true}`},
@@ -216,6 +212,10 @@ func TestWebhookShortResponseConfirmsMattermostAndPagerDuty(t *testing.T) {
 		{"mattermost 202 rejected", "mattermost", "ok", http.StatusAccepted, false},
 		{"pagerduty accepted 202", "pagerduty", `{"status":"success","message":"Event processed","dedup_key":"alert-1"}`, http.StatusAccepted, true},
 		{"pagerduty 200 rejected", "pagerduty", `{"status":"success","message":"Event processed","dedup_key":"alert-1"}`, http.StatusOK, false},
+		{"pagerduty error 202", "pagerduty", `{"status":"error","message":"bad","dedup_key":"alert-1"}`, http.StatusAccepted, false},
+		{"pagerduty missing dedup 202", "pagerduty", `{"status":"success","message":"Event processed"}`, http.StatusAccepted, false},
+		{"pagerduty with errors 202", "pagerduty", `{"status":"success","dedup_key":"alert-1","errors":["bad"]}`, http.StatusAccepted, false},
+		{"pagerduty duplicate 202", "pagerduty", `{"status":"error","status":"success","dedup_key":"alert-1"}`, http.StatusAccepted, false},
 		{"pagerduty truncated 202", "pagerduty", `{"status":"success","dedup_key":"alert-1"`, http.StatusAccepted, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
