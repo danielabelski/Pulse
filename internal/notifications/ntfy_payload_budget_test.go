@@ -245,9 +245,11 @@ func TestNtfyGroupedWithInvalidUTF8PreservesFooterAndCount(t *testing.T) {
 	manager, url, receipts := newNtfyLimitServer(t)
 	webhook := WebhookConfig{Name: "ntfy", URL: url, Enabled: true, Service: "ntfy"}
 
-	list := ntfyBudgetAlerts(60)
+	// Construct payloads whose raw bytes fit under 4,096 bytes, while UTF-8
+	// replacement (1 byte -> 3-byte U+FFFD) expands them past the limit.
+	list := ntfyBudgetAlerts(45)
 	for i := range list {
-		list[i].Message = strings.Repeat("a", 25) + "\xff\xfe\xfd" + strings.Repeat("b", 10)
+		list[i].Message = strings.Repeat("a", 20) + strings.Repeat("\xff", 16)
 	}
 	if err := manager.sendGroupedWebhook(webhook, list); err != nil {
 		t.Fatalf("grouped ntfy send with invalid UTF-8 failed: %v", err)
@@ -263,9 +265,9 @@ func TestNtfyGroupedWithInvalidUTF8PreservesFooterAndCount(t *testing.T) {
 		}
 	}
 
-	resolvedAlerts := ntfyBudgetAlerts(80)
+	resolvedAlerts := ntfyBudgetAlerts(85)
 	for i := range resolvedAlerts {
-		resolvedAlerts[i].ResourceName = fmt.Sprintf("vm-%03d-\xff\xfe\xfd", i)
+		resolvedAlerts[i].ResourceName = fmt.Sprintf("vm-%03d-%s", i, strings.Repeat("\xff", 10))
 	}
 	if err := manager.sendResolvedWebhook(webhook, resolvedAlerts, time.Now()); err != nil {
 		t.Fatalf("resolved ntfy send with invalid UTF-8 failed: %v", err)
@@ -275,9 +277,13 @@ func TestNtfyGroupedWithInvalidUTF8PreservesFooterAndCount(t *testing.T) {
 	if len(got.body) > ntfyMessageByteLimit || !utf8.Valid(got.body) {
 		t.Fatalf("resolved body is %d bytes (valid UTF-8 %v), want <= %d", len(got.body), utf8.Valid(got.body), ntfyMessageByteLimit)
 	}
+	idx := strings.Index(body, "… and ")
+	if idx < 0 {
+		t.Fatalf("resolved body missing omission marker after invalid UTF-8 expansion:\n%s", body)
+	}
 	shown := strings.Count(body, "\n- ")
 	var omitted int
-	if _, err := fmt.Sscanf(body[strings.Index(body, "… and "):], "… and %d more not shown", &omitted); err != nil {
+	if _, err := fmt.Sscanf(body[idx:], "… and %d more not shown", &omitted); err != nil {
 		t.Fatalf("parse resolved omission line: %v\n%s", err, body)
 	}
 	if shown+omitted != len(resolvedAlerts) {
