@@ -872,6 +872,34 @@ describe('buildSummaryModel', () => {
     expect(summaryHeadline(model)).toBe('Nothing needs you in what Pulse can read');
   });
 
+  it('says a quiet machine is quiet, even when one of its disks is failing', () => {
+    const machine = (verdict: 'ok' | 'stale') =>
+      resource({
+        id: 'nas',
+        type: 'agent',
+        name: 'nas',
+        platformType: 'agent',
+        health: { verdict, reasons: [] },
+      });
+    const disk = resource({
+      id: 'sda',
+      type: 'physical_disk',
+      name: 'sda',
+      parentId: 'nas',
+      health: { verdict: 'attention', reasons: [] },
+      physicalDisk: { devPath: '/dev/sda', health: 'FAILED' },
+    } as unknown as Named);
+    const quiet = build([...estate(), machine('stale'), disk]);
+    expect(quiet.unread).toMatchObject([{ name: 'nas', text: 'No recent reading' }]);
+    expect(quiet.hosts.find((host) => host.id === 'nas')?.tone).toBe('quiet');
+    // The disk is still listed as what needs you.
+    expect(quiet.needs.map((need) => need.id)).toEqual(['sda']);
+
+    const reporting = build([...estate(), machine('ok'), disk]);
+    expect(reporting.unread).toEqual([]);
+    expect(reporting.hosts.find((host) => host.id === 'nas')?.tone).toBe('warning');
+  });
+
   it('counts the checks that answer, and lists one that does not as what needs you', () => {
     const check = (id: string, name: string, up: boolean): Resource =>
       resource({
@@ -1239,6 +1267,27 @@ describe('buildSummaryModel', () => {
     expect(model.pools.find((pool) => pool.name === 'Root disk')?.alarm).toBe('warning');
   });
 
+  it('lists a disk that is the same size as a pool on its machine', () => {
+    const machine = resource({
+      id: 'agent-9',
+      type: 'agent',
+      name: 'studio',
+      platformType: 'agent',
+      agent: { disks: [{ mountpoint: '/mnt/media', total: 4000, used: 3880, free: 120 }] },
+    } as unknown as Named);
+    const tank = resource({
+      id: 'tank',
+      type: 'storage',
+      name: 'tank',
+      parentId: 'agent-9',
+      disk: { current: 5, total: 4000, used: 200 },
+    });
+    expect(build([machine, tank]).pools.map((pool) => [pool.name, pool.usedPercent])).toEqual([
+      ['/mnt/media', 97],
+      ['tank', 5],
+    ]);
+  });
+
   it('shows a disk as full as its alert and the tables do', () => {
     // 5% of an ext4 disk is held back, so df and the agent call it fuller.
     const disks = [{ mountpoint: '/', total: 1000, used: 910, usage: 92.84 }];
@@ -1309,11 +1358,21 @@ describe('buildSummaryModel', () => {
         podPhase: 'Running',
         podContainers: [{ name: 'worker', ready: false, state: 'running' }],
       }),
+      resource({
+        id: 'hpa',
+        type: 'k8s-horizontal-pod-autoscaler',
+        name: 'web',
+        platformType: 'kubernetes',
+        status: 'degraded',
+        health: degraded,
+        kubernetes: { reason: 'FailedGetResourceMetric' },
+      }),
     ];
     const model = build(resources);
     const text = (id: string) => model.needs.find((need) => need.id === id)?.text;
     expect(text('paused')).toBe('Paused');
     expect(text('check')).toBe('Answers from 1 of 2 places');
+    expect(text('hpa')).toBe('Not scaling');
     expect(text('cluster')).toBe('Needs attention: nightly (Unschedulable) and worker (Not ready)');
     // The cluster's line already names them. Their own rows say the same words.
     expect(text('pod-1')).toBeUndefined();

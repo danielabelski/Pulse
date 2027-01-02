@@ -195,52 +195,46 @@ func TestDiskTemperaturesKeepBareGraphNames(t *testing.T) {
 	assertCalls(t, appliance, "reporting.get_data")
 }
 
-// A disk in standby has no temperature, so its rows hold a time and a null.
-// The time must not be read as degrees.
-func TestStandbyDiskTemperatureIsNotReadFromTheTimeColumn(t *testing.T) {
-	const at = int64(1796913189)
+func TestDiskTemperaturesSkipDisksWithoutAReading(t *testing.T) {
+	// A disk that reports nothing still has rows, and each starts with its time.
 	for name, tc := range map[string]struct {
-		mean any
-		data []any
-		want int
+		reading any
+		mean    func(end int64, value any) any
 	}{
-		"null mean":        {map[string]any{"temperature_value": nil}, []any{[]any{at - 1, nil}, []any{at, nil}}, 0},
-		"empty mean":       {map[string]any{}, []any{[]any{at, nil}}, 0},
-		"zero mean":        {map[string]any{"temperature_value": 0.0}, []any{[]any{at, 0.0}}, 0},
-		"no summary":       {nil, []any{[]any{at, nil}}, 0},
-		"rows, no summary": {nil, []any{[]any{at - 2, 33.0}, []any{at - 1, 34.0}, []any{at, nil}}, 34},
-		"summary":          {map[string]any{"temperature_value": 35.0}, []any{[]any{at, 36.0}}, 35},
+		"null":                    {nil, func(_ int64, value any) any { return map[string]any{"temperature_value": value} }},
+		"zero":                    {0.0, func(_ int64, value any) any { return map[string]any{"temperature_value": value} }},
+		"null mean beside a time": {nil, func(end int64, value any) any { return []any{end - 90, value} }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := newMockServerWithRPC(t, defaultAPIResponses(), nil, func(t *testing.T, conn *websocket.Conn) {
-				auth := readRPCRequest(t, conn)
-				writeRPCResult(t, conn, auth.ID, true)
 				for {
 					var request trueNASRPCRequest
 					if conn.ReadJSON(&request) != nil {
 						return
 					}
-					if request.Method != "reporting.get_data" {
-						writeRPCResult(t, conn, request.ID, []any{map[string]any{"name": "disktemp", "identifiers": []string{"sda"}}})
-						continue
+					switch request.Method {
+					case "auth.login_with_api_key":
+						writeRPCResult(t, conn, request.ID, true)
+					case "reporting.netdata_graphs":
+						writeRPCResult(t, conn, request.ID, []any{map[string]any{"name": "disktemp", "identifiers": []string{"sda", "sdb"}}})
+					default:
+						end := time.Now().Unix()
+						graph := func(disk string, value any) map[string]any {
+							return map[string]any{
+								"name": "disktemp", "identifier": disk,
+								"legend":       []string{"time", "temperature_value"},
+								"data":         [][]any{{end - 120, value}, {end - 60, value}},
+								"aggregations": map[string]any{"mean": tc.mean(end, value)},
+							}
+						}
+						writeRPCResult(t, conn, request.ID, []any{graph("sda", tc.reading), graph("sdb", 36.0)})
 					}
-					writeRPCResult(t, conn, request.ID, []any{map[string]any{
-						"name": "disktemp", "identifier": "sda", "legend": []string{"time", "temperature_value"},
-						"data": tc.data, "start": at - 300, "end": at,
-						"aggregations": map[string]any{"min": tc.mean, "mean": tc.mean, "max": tc.mean},
-					}})
 				}
 			})
 			t.Cleanup(server.Close)
 			client := mustClientForServer(t, server.URL, ClientConfig{APIKey: "fixture-key"})
 			t.Cleanup(client.Close)
-			got, err := client.getDiskTemperaturesFromReporting(context.Background(), []string{"sda"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got["sda"] != tc.want {
-				t.Fatalf("temperature = %d, want %d", got["sda"], tc.want)
-			}
+			assertDiskTemperatures(t, client, []string{"sda", "sdb"}, map[string]int{"sdb": 36})
 		})
 	}
 }

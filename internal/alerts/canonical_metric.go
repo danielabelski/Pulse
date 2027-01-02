@@ -224,7 +224,8 @@ func (m *Manager) evaluateCanonicalMetricAlert(spec alertspecs.ResourceAlertSpec
 		preservationLog.emit()
 		historyLog.emit()
 	}()
-	if m.dockerContainerResourceMutedNoLock(spec.ResourceID) {
+	// Alerts may have been turned off since the caller checked.
+	if !m.config.Enabled || m.dockerContainerResourceMutedNoLock(spec.ResourceID) {
 		return false
 	}
 
@@ -562,7 +563,7 @@ func alertspecsMetricTriggered(spec *alertspecs.MetricThresholdSpec, observed fl
 
 // metricAlertClassificationKeys name what a metric alert is about and which
 // platform owns it. They describe the resource, not the reading.
-var metricAlertClassificationKeys = []string{"resourceType", alertPlatformTypeKey}
+var metricAlertClassificationKeys = []string{"resourceType", alertPlatformTypeKey, alertCephSourceKey}
 
 // refreshMetricAlertClassification copies the producer's current
 // classification onto an open alert and reports whether anything changed.

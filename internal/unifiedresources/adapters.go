@@ -433,7 +433,7 @@ func resourceFromHost(host models.Host) (Resource, ResourceIdentity) {
 				Operation:       r.Operation,
 				Risk:            storageRiskFromAssessment(assessment),
 			}
-			if !isInternalHostRAIDDevice(r.Device) {
+			if !storagehealth.IsVendorManagedSystemRAIDArray(host, r) {
 				storageAssessments = append(storageAssessments, assessment)
 			}
 		}
@@ -1114,6 +1114,7 @@ func resourceFromHostSMARTDisk(host models.Host, disk models.HostDiskSMART) (Res
 			SizeBytes:    sizeBytes,
 			Health:       health,
 			Wearout:      wearout,
+			WearoutSpent: wearout == 0,
 			Temperature:  temperature,
 			Used:         used,
 			StorageRole:  unraidDiskRole(unraidDisk),
@@ -2593,6 +2594,7 @@ func resourceFromPhysicalDisk(disk models.PhysicalDisk) (Resource, ResourceIdent
 		SizeBytes:    disk.Size,
 		Health:       disk.Health,
 		Wearout:      wearout,
+		WearoutSpent: storagehealth.WearoutSpent(disk.WearoutSpent, wearout, disk.Type),
 		Temperature:  disk.Temperature,
 		RPM:          disk.RPM,
 		Used:         disk.Used,
@@ -2713,6 +2715,9 @@ func isZFSStorageType(storageType string) bool {
 
 func resourceFromDockerContainer(ct models.DockerContainer, host models.DockerHost) (Resource, ResourceIdentity) {
 	metrics := metricsFromDockerContainer(ct, host.CPUs)
+	if !DockerContainerUsageReported(host) {
+		metrics = &ResourceMetrics{}
+	}
 	stampResourceMetricRates(metrics, dockerInventoryObservedAt(host))
 	now := time.Now().UTC()
 	runtime := strings.TrimSpace(host.Runtime)
@@ -2846,7 +2851,7 @@ func resourceFromDockerContainer(ct models.DockerContainer, host models.DockerHo
 		Technology:   runtime,
 		Name:         ct.Name,
 		Status:       statusFromDockerState(ct.State),
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    now,
 		Metrics:      metrics,
 		Capabilities: dockerContainerLifecycleCapabilities(ct, host, runtime, now),
@@ -3075,7 +3080,7 @@ func resourceFromDockerService(service models.DockerService, host models.DockerH
 		Technology:   "docker",
 		Name:         strings.TrimSpace(service.Name),
 		Status:       statusFromDockerService(service),
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    now,
 		Docker:       docker,
 		Tags:         labelsToTags(docker.Labels),
@@ -3118,7 +3123,7 @@ func resourceFromDockerImage(image models.DockerImage, host models.DockerHost) (
 		Technology:   firstNonEmpty(strings.TrimSpace(host.Runtime), "docker"),
 		Name:         name,
 		Status:       StatusOnline,
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    time.Now().UTC(),
 		Docker:       docker,
 		Tags:         labelsToTags(labels),
@@ -3152,7 +3157,7 @@ func resourceFromDockerVolume(volume models.DockerVolume, host models.DockerHost
 		Technology:   firstNonEmpty(strings.TrimSpace(host.Runtime), "docker"),
 		Name:         name,
 		Status:       StatusOnline,
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    time.Now().UTC(),
 		Docker:       docker,
 		Tags:         labelsToTags(labels),
@@ -3196,7 +3201,7 @@ func resourceFromDockerNetwork(network models.DockerNetwork, host models.DockerH
 		Technology:   firstNonEmpty(strings.TrimSpace(host.Runtime), "docker"),
 		Name:         name,
 		Status:       StatusOnline,
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    time.Now().UTC(),
 		Docker:       docker,
 		Tags:         labelsToTags(labels),
@@ -3237,7 +3242,7 @@ func resourceFromDockerTask(task models.DockerTask, host models.DockerHost) (Res
 		Technology:   "docker",
 		Name:         name,
 		Status:       statusFromDockerTask(task),
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    time.Now().UTC(),
 		Docker:       docker,
 	}
@@ -3282,7 +3287,7 @@ func resourceFromDockerSwarmNode(node models.DockerNode, host models.DockerHost)
 		Technology:   "docker",
 		Name:         name,
 		Status:       statusFromDockerSwarmNode(node),
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    time.Now().UTC(),
 		Docker:       docker,
 		Tags:         labelsToTags(labels),
@@ -3320,7 +3325,7 @@ func resourceFromDockerSecret(secret models.DockerSecret, host models.DockerHost
 		Technology:   "docker",
 		Name:         name,
 		Status:       StatusOnline,
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    time.Now().UTC(),
 		Docker:       docker,
 		Tags:         labelsToTags(labels),
@@ -3357,7 +3362,7 @@ func resourceFromDockerConfig(config models.DockerConfig, host models.DockerHost
 		Technology:   "docker",
 		Name:         name,
 		Status:       StatusOnline,
-		LastSeen:     host.LastSeen,
+		LastSeen:     dockerInventoryObservedAt(host),
 		UpdatedAt:    time.Now().UTC(),
 		Docker:       docker,
 		Tags:         labelsToTags(labels),
@@ -3454,7 +3459,7 @@ func resourceFromKubernetesNode(cluster models.KubernetesCluster, node models.Ku
 	uptimeSeconds := int64(0)
 	ready := node.Ready
 	var temperature *float64
-	if linkedHost != nil {
+	if linkedHost != nil && !hostReportsStopped(*linkedHost) {
 		uptimeSeconds = linkedHost.UptimeSeconds
 		temperature = models.HostSensorPrimaryCPUTemperatureCelsius(linkedHost.Sensors)
 	}
@@ -3615,6 +3620,8 @@ func resourceFromKubernetesDeployment(cluster models.KubernetesCluster, deployme
 			ReadyReplicas:      deployment.ReadyReplicas,
 			AvailableReplicas:  deployment.AvailableReplicas,
 			ObservedGeneration: deployment.ObservedGeneration,
+			Reason:             deployment.Reason,
+			Message:            deployment.Message,
 			Labels:             labels,
 			CreatedAt:          zeroTimeToPtr(deployment.CreatedAt),
 			MetricCapabilities: cloneKubernetesMetricCapabilities(capabilities),
@@ -3767,6 +3774,7 @@ func resourceFromKubernetesJob(cluster models.KubernetesCluster, job models.Kube
 	data.JobUID = job.UID
 	data.ResourceUID = job.UID
 	data.Namespace = job.Namespace
+	data.Phase = job.Phase
 	data.DesiredReplicas = job.DesiredCompletions
 	data.Succeeded = job.Succeeded
 	data.Failed = job.Failed
@@ -3873,7 +3881,7 @@ func resourceFromKubernetesPersistentVolume(cluster models.KubernetesCluster, vo
 		Type:         ResourceTypeK8sPV,
 		Technology:   "kubernetes",
 		Name:         volume.Name,
-		Status:       statusFromKubernetesPhase(volume.Phase),
+		Status:       statusFromKubernetesVolumePhase(volume.Phase),
 		LastSeen:     cluster.LastSeen,
 		UpdatedAt:    time.Now().UTC(),
 		Kubernetes:   &data,
@@ -3894,6 +3902,7 @@ func resourceFromKubernetesPersistentVolumeClaim(cluster models.KubernetesCluste
 	data.ResourceUID = claim.UID
 	data.Namespace = claim.Namespace
 	data.Phase = claim.Phase
+	data.Reason = claim.Reason
 	data.StorageClass = claim.StorageClass
 	data.RequestedBytes = claim.RequestedBytes
 	data.CapacityBytes = claim.CapacityBytes
@@ -3901,7 +3910,7 @@ func resourceFromKubernetesPersistentVolumeClaim(cluster models.KubernetesCluste
 	data.VolumeName = claim.VolumeName
 	data.Labels = labels
 	data.CreatedAt = zeroTimeToPtr(claim.CreatedAt)
-	return namespacedKubernetesResource(cluster, clusterName, claim.Namespace, claim.Name, ResourceTypeK8sPVC, statusFromKubernetesPhase(claim.Phase), data, labels)
+	return namespacedKubernetesResource(cluster, clusterName, claim.Namespace, claim.Name, ResourceTypeK8sPVC, statusFromKubernetesPersistentVolumeClaim(claim), data, labels)
 }
 
 func resourceFromKubernetesStorageClass(cluster models.KubernetesCluster, class models.KubernetesStorageClass, capabilities *K8sMetricCapabilities) (Resource, ResourceIdentity) {
@@ -4129,6 +4138,8 @@ func resourceFromKubernetesHorizontalPodAutoscaler(cluster models.KubernetesClus
 	data.CurrentReplicas = autoscaler.CurrentReplicas
 	data.DesiredReplicas = autoscaler.DesiredReplicas
 	data.MetricTypes = append([]string(nil), autoscaler.MetricTypes...)
+	data.Reason = autoscaler.Reason
+	data.Message = autoscaler.Message
 	data.Labels = labels
 	data.CreatedAt = zeroTimeToPtr(autoscaler.CreatedAt)
 	return namespacedKubernetesResource(cluster, clusterName, autoscaler.Namespace, autoscaler.Name, ResourceTypeK8sHPA, statusFromKubernetesHorizontalPodAutoscaler(autoscaler), data, labels)

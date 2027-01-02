@@ -11,6 +11,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"math"
 	"math/rand"
 	"net/http"
@@ -402,6 +403,18 @@ func mergeNVMeTempsIntoDisks(disks []models.PhysicalDisk, nodes []models.Node) [
 	updated := make([]models.PhysicalDisk, len(disks))
 	copy(updated, disks)
 
+	// Between full disk polls the disks carry their last reading. One taken
+	// from these sensor lists is replaced by a newer one; a reading from
+	// another source is left alone.
+	refreshed := make([]bool, len(updated))
+	refreshable := func(i int, sources ...string) bool {
+		if refreshed[i] {
+			return false
+		}
+		return updated[i].Temperature == 0 ||
+			(updated[i].Collection != nil && slices.Contains(sources, updated[i].Collection.Temperature.Source))
+	}
+
 	// Process SMART temperatures first (preferred method)
 	for i := range updated {
 		smartTemps, ok := smartTempsByNode[updated[i].Node]
@@ -423,6 +436,7 @@ func mergeNVMeTempsIntoDisks(disks []models.PhysicalDisk, nodes []models.Node) [
 					strings.EqualFold(candidate.WWN, updated[i].WWN)
 			}); temp != nil && temp.Temperature > 0 && !temp.StandbySkipped {
 				setPhysicalDiskTemperature(&updated[i], temp.Temperature, proxmoxNodeSMARTTemperatureSource)
+				refreshed[i] = true
 				log.Debug().
 					Str("disk", updated[i].DevPath).
 					Str("wwn", updated[i].WWN).
@@ -432,12 +446,14 @@ func mergeNVMeTempsIntoDisks(disks []models.PhysicalDisk, nodes []models.Node) [
 		}
 
 		// Fall back to serial number match (case-insensitive)
-		if diskinventory.IsUsableHardwareID(updated[i].Serial) && updated[i].Temperature == 0 {
+		if diskinventory.IsUsableHardwareID(updated[i].Serial) &&
+			refreshable(i, proxmoxNodeSMARTTemperatureSource, proxmoxNodeNVMeTemperatureSource) {
 			if temp := uniqueDiskTemperatureMatch(smartTemps, func(candidate models.DiskTemp) bool {
 				return diskinventory.IsUsableHardwareID(candidate.Serial) &&
 					strings.EqualFold(candidate.Serial, updated[i].Serial)
 			}); temp != nil && temp.Temperature > 0 && !temp.StandbySkipped {
 				setPhysicalDiskTemperature(&updated[i], temp.Temperature, proxmoxNodeSMARTTemperatureSource)
+				refreshed[i] = true
 				log.Debug().
 					Str("disk", updated[i].DevPath).
 					Str("serial", updated[i].Serial).
@@ -447,13 +463,14 @@ func mergeNVMeTempsIntoDisks(disks []models.PhysicalDisk, nodes []models.Node) [
 		}
 
 		// Last resort: match by device path (normalized)
-		if updated[i].Temperature == 0 {
+		if refreshable(i, proxmoxNodeSMARTTemperatureSource, proxmoxNodeNVMeTemperatureSource) {
 			normalizedDevPath := normalizeSMARTDeviceIdentifier(updated[i].DevPath)
 			if temp := uniqueDiskTemperatureMatch(smartTemps, func(candidate models.DiskTemp) bool {
 				normalizedTempDev := normalizeSMARTDeviceIdentifier(candidate.Device)
 				return normalizedTempDev != "" && normalizedTempDev == normalizedDevPath
 			}); temp != nil && temp.Temperature > 0 && !temp.StandbySkipped {
 				setPhysicalDiskTemperature(&updated[i], temp.Temperature, proxmoxNodeSMARTTemperatureSource)
+				refreshed[i] = true
 				log.Debug().
 					Str("disk", updated[i].DevPath).
 					Int("temp", temp.Temperature).
@@ -462,10 +479,12 @@ func mergeNVMeTempsIntoDisks(disks []models.PhysicalDisk, nodes []models.Node) [
 		}
 	}
 
-	// Process legacy NVMe temperatures for disks that didn't get SMART data
+	// Process legacy NVMe temperatures for disks that didn't get SMART data.
+	// That list is only ordered, so a disk's place in it counts every NVMe
+	// disk of the node, including those SMART already covered.
 	disksByNode := make(map[string][]int)
 	for i := range updated {
-		if strings.EqualFold(updated[i].Type, "nvme") && updated[i].Temperature == 0 {
+		if strings.EqualFold(updated[i].Type, "nvme") {
 			disksByNode[updated[i].Node] = append(disksByNode[updated[i].Node], i)
 		}
 	}
@@ -483,6 +502,9 @@ func mergeNVMeTempsIntoDisks(disks []models.PhysicalDisk, nodes []models.Node) [
 		for idx, diskIdx := range diskIndexes {
 			if idx >= len(temps) {
 				break
+			}
+			if !refreshable(diskIdx, proxmoxNodeNVMeTemperatureSource) {
+				continue
 			}
 
 			tempVal := temps[idx].Temp
@@ -747,6 +769,8 @@ func mergeHostAgentSMARTIntoDisks(disks []models.PhysicalDisk, nodes []models.No
 		if strings.TrimSpace(updated[i].WWN) == "" && strings.TrimSpace(matched.WWN) != "" {
 			updated[i].WWN = strings.TrimSpace(matched.WWN)
 		}
+		// Decide this while the type still says what Proxmox called the disk.
+		updated[i].WearoutSpent = storagehealth.WearoutSpent(updated[i].WearoutSpent, updated[i].Wearout, updated[i].Type)
 		if shouldPromoteHostAgentDiskType(updated[i].Type, matched.Type) {
 			updated[i].Type = strings.TrimSpace(matched.Type)
 		}
@@ -787,6 +811,7 @@ func mergeHostAgentSMARTIntoDisks(disks []models.PhysicalDisk, nodes []models.No
 					derivedWearout < updated[i].Wearout ||
 					storagehealth.IsUnreliableProxmoxWearout(updated[i].Model, updated[i].Wearout) {
 					updated[i].Wearout = derivedWearout
+					updated[i].WearoutSpent = derivedWearout == 0
 				}
 			}
 		}
@@ -964,6 +989,7 @@ func physicalDiskFromReadStateView(view *unifiedresources.PhysicalDiskView) mode
 		Size:            view.SizeBytes(),
 		Health:          view.Health(),
 		Wearout:         view.Wearout(),
+		WearoutSpent:    view.WearoutSpent(),
 		Temperature:     view.Temperature(),
 		RPM:             view.RPM(),
 		Used:            view.Used(),
@@ -1351,6 +1377,7 @@ type Monitor struct {
 	availabilityByLocation         map[string]map[string]AvailabilityProbeStatus
 	availabilityProbeTrackers      map[string]availabilityProbeAssignmentTracker
 	availabilityPushStates         map[string]availabilityPushState
+	availabilityPushMu             sync.Mutex // Held from a push check's state change until its status is published. Taken before mu.
 	availabilityPushSaveMu         sync.Mutex // Keeps an older snapshot from overwriting a newer one on disk.
 	pollProviders                  map[InstanceType]PollProvider
 	pollMetrics                    *PollMetrics
@@ -1423,6 +1450,7 @@ type Monitor struct {
 	pveArchiveWriters              map[string]map[string]pveArchiveWriter // Accepted archive writers by connection and task ID, independent of live task display; guarded by mu.
 	lastPBSBackupPoll              map[string]time.Time                   // Track last PBS backup poll per instance
 	pveBackupInventoryReady        map[string]map[string]bool             // Track PVE guest inventory readiness for backup orphan detection
+	pveIgnoredGuests               map[string]pveIgnoredGuestSet          // Track guests on ignored nodes, whose backups can sit on shared storage
 	pveBackupTemplateSubjects      map[string]map[string]struct{}         // Track template VMIDs excluded from runtime workloads but valid for backups
 	backupPermissionWarnings       map[string]string                      // Track backup permission issues per instance (instance -> warning message)
 	backupAlertEvalMu              sync.Mutex                             // Coalesce global rollup reads and order failure/recovery publication.
@@ -1441,6 +1469,7 @@ type Monitor struct {
 	rrdCacheMu                     sync.RWMutex // Protects short-lived guest memory caches.
 	nodeRRDMemCache                map[string]rrdMemCacheEntry
 	vmAgentMemCache                map[string]agentMemCacheEntry
+	guestAgentUncertain            map[string]guestAgentUncertainCommands
 	vmAgentMemInFlight             map[string]*guestMemoryFetch    // Guarded by rrdCacheMu; retained until the read returns, even after invalidation.
 	vmFSInfoCache                  map[string]vmFSInfoCacheEntry   // Guarded by rrdCacheMu; completed get-fsinfo replies.
 	removedDockerHosts             map[string]time.Time            // Track deliberately removed Docker hosts (ID -> removal time)
@@ -1541,6 +1570,9 @@ type Monitor struct {
 	// dispatch to it, because the node itself (not one guest) is the likely
 	// problem — e.g. pct exec crawling under NFS flapping.
 	dockerNodeProbeFailures map[string]*dockerProbeFailureState
+	// When each Docker host inside an LXC, by agent ID, first reported no
+	// containers after having some. Cleared by any other report.
+	dockerEmptyInventorySince map[string]time.Time
 	// Nodes already logged as having no agent proven to run on them, so a skip
 	// that repeats every poll logs once.
 	dockerNodesWithoutProvenAgent map[string]struct{}
@@ -1665,6 +1697,15 @@ type agentProfileCacheEntry struct {
 
 const agentProfileCacheTTL = 60 * time.Second
 
+// backupPollCyclePeriod is how often backups are read without a fixed interval.
+func (m *Monitor) backupPollCyclePeriod() time.Duration {
+	backupCycles := m.config.BackupPollingCycles
+	if backupCycles <= 0 {
+		backupCycles = 10
+	}
+	return time.Duration(backupCycles) * m.effectivePVEPollingInterval()
+}
+
 // shouldRunBackupPoll determines whether a backup polling cycle should execute.
 // Returns whether polling should run, a human-readable skip reason, and the timestamp to record.
 func (m *Monitor) shouldRunBackupPoll(last time.Time, now time.Time) (bool, string, time.Time) {
@@ -1685,15 +1726,10 @@ func (m *Monitor) shouldRunBackupPoll(last time.Time, now time.Time) (bool, stri
 		return true, "", now
 	}
 
-	backupCycles := m.config.BackupPollingCycles
-	if backupCycles <= 0 {
-		backupCycles = 10
-	}
-
 	// Each connection polls on its own adaptive schedule, so it can go a long
 	// time without running on a cycle that happens to be a multiple of
 	// backupCycles. Measure the cycles from its own last backup poll instead.
-	period := time.Duration(backupCycles) * m.effectivePVEPollingInterval()
+	period := m.backupPollCyclePeriod()
 	if last.IsZero() || now.Sub(last) >= period {
 		return true, "", now
 	}
@@ -1918,6 +1954,13 @@ func checkContainerizedTempMonitoring() {
 			"See documentation for hardening recommendations.")
 }
 
+// logUnreadableAgentRecord explains why monitoring does not start. Pulse does
+// not continue without the record, because it would then accept reports from
+// agents that were removed or replaced.
+func logUnreadableAgentRecord(path string, err error) {
+	log.Error().Err(err).Str("file", path).Msg("Nothing is being monitored and no alerts are sent, because a file Pulse needs to recognize its agents is damaged or unreadable. Restore the file from a backup. Without a backup, move it out of the data folder; agents you removed earlier can then report again. Restart Pulse afterwards")
+}
+
 // New creates a new Monitor instance
 func New(cfg *config.Config) (*Monitor, error) {
 	if cfg == nil {
@@ -1926,10 +1969,12 @@ func New(cfg *config.Config) (*Monitor, error) {
 
 	hostContinuityStore := config.NewHostContinuityStore(cfg.DataPath, nil)
 	if err := hostContinuityStore.LoadError(); err != nil {
+		logUnreadableAgentRecord(filepath.Join(cfg.DataPath, "host_continuity.json"), err)
 		return nil, fmt.Errorf("load host continuity lifecycle journal: %w", err)
 	}
 	dockerReportOrderStore := config.NewDockerReportOrderStore(cfg.DataPath, nil)
 	if err := dockerReportOrderStore.LoadError(); err != nil {
+		logUnreadableAgentRecord(filepath.Join(cfg.DataPath, "docker_report_order.json"), err)
 		return nil, fmt.Errorf("load Docker report order journal: %w", err)
 	}
 	// An unreadable record only loses carried PBS job failures; PBS reports
@@ -2258,6 +2303,7 @@ func New(cfg *config.Config) (*Monitor, error) {
 
 	// Load saved configurations
 	if alertConfig, err := m.configPersist.LoadAlertConfig(); err == nil {
+		m.alertManager.AwaitResourceIntentIdentityResolver()
 		m.alertManager.UpdateConfig(*alertConfig)
 		// Apply schedule settings to notification manager
 		m.notificationMgr.SetEnabled(alertConfig.Enabled && alertConfig.ActivationState == alerts.ActivationActive)
@@ -3358,6 +3404,7 @@ func (m *Monitor) SchedulerHealth() SchedulerHealthResponse {
 			breakerRefs[k] = v
 		}
 	}
+	backupWarnings := maps.Clone(m.backupPermissionWarnings)
 	m.mu.RUnlock()
 	for key, breaker := range breakerRefs {
 		instanceType := InstanceType("unknown")
@@ -3515,7 +3562,7 @@ func (m *Monitor) SchedulerHealth() SchedulerHealthResponse {
 			// Collect any warnings for this instance
 			var warnings []string
 			if instType == "pve" {
-				if warning, ok := m.backupPermissionWarnings[instName]; ok {
+				if warning, ok := backupWarnings[instName]; ok {
 					warnings = append(warnings, warning)
 				}
 			}
@@ -7240,6 +7287,7 @@ func (m *Monitor) syncUnifiedPhysicalDiskMetrics(store ResourceStoreInterface, h
 			Size:            resource.PhysicalDisk.SizeBytes,
 			Health:          resource.PhysicalDisk.Health,
 			Wearout:         resource.PhysicalDisk.Wearout,
+			WearoutSpent:    resource.PhysicalDisk.WearoutSpent,
 			Temperature:     resource.PhysicalDisk.Temperature,
 			RPM:             resource.PhysicalDisk.RPM,
 			Used:            resource.PhysicalDisk.Used,
@@ -7587,7 +7635,7 @@ func (m *Monitor) hostResourceCustomURL(resource unifiedresources.Resource) (str
 		m.dockerMetadataStore != nil {
 		for _, candidate := range candidates {
 			if meta := m.dockerMetadataStore.GetHostMetadata(candidate); meta != nil {
-				if customURL := strings.TrimSpace(meta.CustomURL); customURL != "" {
+				if customURL := strings.TrimSpace(meta.CustomURL); customURL != "" && !m.metadataKeyOfCloneSource(resource, candidate) {
 					return customURL, true
 				}
 			}
@@ -7598,13 +7646,34 @@ func (m *Monitor) hostResourceCustomURL(resource unifiedresources.Resource) (str
 	if m.hostMetadataStore != nil {
 		for _, candidate := range candidates {
 			if meta := m.hostMetadataStore.Get(candidate); meta != nil {
-				if customURL := strings.TrimSpace(meta.CustomURL); customURL != "" {
+				if customURL := strings.TrimSpace(meta.CustomURL); customURL != "" && !m.metadataKeyOfCloneSource(resource, candidate) {
 					return customURL, true
 				}
 			}
 		}
 	}
 	return "", false
+}
+
+// metadataKeyOfCloneSource reports whether a metadata key found through the
+// resource's machine ID is the ID of another live machine. Cloned machines share
+// a machine ID, and the first of them has it as its own ID, so what is saved
+// there belongs to that machine only.
+func (m *Monitor) metadataKeyOfCloneSource(resource unifiedresources.Resource, key string) bool {
+	if m.state == nil || !hostAgentIdentifiersMatch(key, resource.Identity.MachineID) {
+		return false
+	}
+	if agent := resource.Agent; agent != nil && strings.TrimSpace(agent.AgentID) != key {
+		if owner, ok := m.state.GetHost(key); ok && !unifiedresources.HostnamesEquivalent(owner.Hostname, agent.Hostname) {
+			return true
+		}
+	}
+	if docker := resource.Docker; docker != nil && strings.TrimSpace(docker.HostSourceID) != key {
+		if owner, ok := m.GetDockerHost(key); ok && !unifiedresources.HostnamesEquivalent(owner.Hostname, docker.Hostname) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Monitor) dockerAppContainerCustomURL(

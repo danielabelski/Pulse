@@ -50,7 +50,7 @@ const DiagnosticCard: Component<{
         <div class={`rounded-md bg-surface p-2 ${tone().iconClass}`}>
           <props.icon class="h-4 w-4" />
         </div>
-        <h4 class="text-sm font-semibold text-base-content">{props.title}</h4>
+        <h3 class="text-sm font-semibold text-base-content">{props.title}</h3>
       </div>
       <div class="space-y-1.5 text-xs text-muted">{props.children}</div>
     </div>
@@ -62,7 +62,7 @@ const MetricRow: Component<{
   mono?: boolean;
   value: string | number | undefined;
 }> = (props) => (
-  <div class="flex items-center justify-between border-b border-border-subtle py-1.5 last:border-0">
+  <div class="flex items-center justify-between border-b border-border py-1.5 last:border-0">
     <span class="text-muted">{props.label}</span>
     <span class={`text-base-content ${props.mono ? 'font-mono text-[11px]' : 'font-medium'}`}>
       {props.value ?? 'Unknown'}
@@ -99,9 +99,9 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
           >
             <div class="mb-3 flex items-center gap-3">
               <XCircle class="h-5 w-5 text-red-600 dark:text-red-400" />
-              <h4 id={errorsTitleId} class="text-sm font-semibold text-red-900 dark:text-red-100">
+              <h3 id={errorsTitleId} class="text-sm font-semibold text-red-900 dark:text-red-100">
                 Errors Detected
-              </h4>
+              </h3>
             </div>
             <ul
               aria-labelledby={errorsTitleId}
@@ -175,7 +175,7 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
             <div class="space-y-1">
               <For each={props.diagnosticsData?.nodes || []}>
                 {(node) => (
-                  <div class="flex items-center justify-between border-b border-border-subtle py-1 last:border-0">
+                  <div class="flex items-center justify-between border-b border-border py-1 last:border-0">
                     <span class="max-w-[120px] truncate" title={node.host}>
                       {node.name}
                     </span>
@@ -211,7 +211,7 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
               <div class="space-y-1">
                 <For each={props.diagnosticsData?.pbs || []}>
                   {(pbs) => (
-                    <div class="border-b border-border-subtle py-1 last:border-0">
+                    <div class="border-b border-border py-1 last:border-0">
                       <div class="flex items-center justify-between">
                         <span class="max-w-[120px] truncate" title={pbs.host}>
                           {pbs.name}
@@ -283,7 +283,7 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
                   <Database class="h-4 w-4 text-blue-600 dark:text-blue-400" />
                 </div>
                 <div>
-                  <h4 class="text-sm font-semibold text-base-content">Metrics Store</h4>
+                  <h3 class="text-sm font-semibold text-base-content">Metrics Store</h3>
                   <p class="text-xs text-muted">History persistence health</p>
                 </div>
                 <div class="ml-auto">
@@ -372,7 +372,7 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
                   <Shield class="h-4 w-4 text-blue-600 dark:text-blue-400" />
                 </div>
                 <div>
-                  <h4 class="text-sm font-semibold text-base-content">API Tokens</h4>
+                  <h3 class="text-sm font-semibold text-base-content">API Tokens</h3>
                   <p class="text-xs text-muted">Authentication status</p>
                 </div>
                 <div class="ml-auto">
@@ -405,9 +405,9 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
                   <Database class="h-4 w-4 text-blue-600 dark:text-blue-400" />
                 </div>
                 <div>
-                  <h4 class="text-sm font-semibold text-base-content">
+                  <h3 class="text-sm font-semibold text-base-content">
                     {DOCKER_PODMAN_SOURCE_LABEL} agents
-                  </h4>
+                  </h3>
                   <p class="text-xs text-muted">
                     Agent-backed {DOCKER_PODMAN_SOURCE_LABEL} monitoring
                   </p>
@@ -435,12 +435,12 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
                 />
               </div>
               <Show when={props.diagnosticsData?.dockerAgents?.recommendedAgentVersion}>
-                <div class="mt-3 border-t border-border-subtle pt-2 text-xs text-muted">
+                <div class="mt-3 border-t border-border pt-2 text-xs text-muted">
                   {DIAGNOSTICS_PANEL_COPY.recommendedVersionLabel}:{' '}
                   {props.diagnosticsData?.dockerAgents?.recommendedAgentVersion}
                 </div>
               </Show>
-              <div class="mt-3 border-t border-border-subtle pt-3">
+              <div class="mt-3 border-t border-border pt-3">
                 <ButtonLink href={buildInfrastructureAgentDoctorPath()} variant="outline" size="sm">
                   Open Agent Doctor
                 </ButtonLink>
@@ -455,7 +455,7 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
                   <AlertTriangle class="h-4 w-4 text-rose-600 dark:text-rose-400" />
                 </div>
                 <div>
-                  <h4 class="text-sm font-semibold text-base-content">Alerts Configuration</h4>
+                  <h3 class="text-sm font-semibold text-base-content">Alerts Configuration</h3>
                   <p class="text-xs text-muted">Alert system status</p>
                 </div>
               </div>
@@ -480,7 +480,7 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
                 />
               </div>
               <Show when={(props.diagnosticsData?.alerts?.notes?.length || 0) > 0}>
-                <ul class="mt-3 list-disc space-y-1 border-t border-border-subtle pt-2 pl-4 text-xs text-muted">
+                <ul class="mt-3 list-disc space-y-1 border-t border-border pt-2 pl-4 text-xs text-muted">
                   <For each={props.diagnosticsData?.alerts?.notes || []}>
                     {(note) => <li>{note}</li>}
                   </For>
@@ -496,7 +496,7 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
                   <Sparkles class="h-4 w-4 text-blue-600 dark:text-blue-400" />
                 </div>
                 <div>
-                  <h4 class="text-sm font-semibold text-base-content">AI runtime</h4>
+                  <h3 class="text-sm font-semibold text-base-content">AI runtime</h3>
                   <p class="text-xs text-muted">Runs Patrol investigations</p>
                 </div>
                 <div class="ml-auto">
@@ -534,7 +534,7 @@ export const DiagnosticsResultsPanel: Component<DiagnosticsResultsPanelProps> = 
                     value={props.diagnosticsData?.aiChat?.healthy ? 'Healthy' : 'Unhealthy'}
                   />
                 </div>
-                <div class="mt-3 flex items-center justify-between border-t border-border-subtle pt-3 text-xs">
+                <div class="mt-3 flex items-center justify-between border-t border-border pt-3 text-xs">
                   <span class="text-muted">Runtime connection</span>
                   <div class="flex items-center gap-1.5">
                     <Show

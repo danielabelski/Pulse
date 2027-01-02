@@ -827,7 +827,8 @@ func paginateProtectionPostures(
 		limit = 100
 	}
 	start := (page - 1) * limit
-	if start >= len(postures) {
+	// A huge caller-supplied page overflows the multiplication.
+	if page-1 > len(postures)/limit || start >= len(postures) {
 		return []recovery.ProtectionPosture{}
 	}
 	end := start + limit
@@ -985,7 +986,7 @@ func paginateRecoveryRollups(filtered []recovery.ProtectionRollup, page int, lim
 	normalizedPage := normalizeRecoveryPage(page)
 
 	offset := (normalizedPage - 1) * normalizedLimit
-	if offset >= len(filtered) {
+	if normalizedPage-1 > len(filtered)/normalizedLimit || offset >= len(filtered) {
 		return []recovery.ProtectionRollup{}
 	}
 	end := offset + normalizedLimit
@@ -1025,6 +1026,7 @@ func buildSeriesFromPoints(points []recovery.RecoveryPoint, opts recovery.ListPo
 	if end.Before(start) {
 		start, end = end, start
 	}
+	start, end = start.Add(offset), end.Add(offset)
 	start = time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
 	end = time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, time.UTC)
 	// Same bound as store.ListPointsSeries: the window decides the bucket count.

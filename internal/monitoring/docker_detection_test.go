@@ -389,7 +389,8 @@ func TestAgentDockerInventoryCollector_MinimalCommandAndReport(t *testing.T) {
 			"CPUS\t2",
 			"MEMTOTAL\t1073741824",
 			"VERSION\t\"26.1.4\"",
-			"CONTAINER\t\"abcdef123456\"\t\"web\"\t\"nginx:latest\"\t\"running\"\t\"Up 2 hours\"\t\"0.0.0.0:8080->80/tcp, 443/tcp\"\t\"2 hours ago\"",
+			// The CLI joins the names of a container that "api" links to.
+			"CONTAINER\t\"abcdef123456\"\t\"api/www,web\"\t\"nginx:latest\"\t\"running\"\t\"Up 2 hours\"\t\"0.0.0.0:8080->80/tcp, 443/tcp\"\t\"2 hours ago\"",
 			"PS_OK",
 			"STAT\t\"abcdef123456\"\t\"web\"\t\"0.50%\"\t\"64MiB / 1GiB\"\t\"6.25%\"\t\"1.2kB / 3.4MB\"\t\"5MB / 6MB\"",
 			"",
@@ -723,6 +724,58 @@ func TestMonitorCollectProxmoxGuestDockerInventory_RefusesEmptyOverwriteOfPopula
 	}
 	if len(hosts[0].Containers) != 1 || hosts[0].Containers[0].Name != "web" {
 		t.Fatalf("empty inventory report wiped the previously-populated container list: %#v", hosts[0].Containers)
+	}
+}
+
+// Removing the last container must not leave it listed, or stop the host's
+// check-ins and report a running Docker as offline.
+func TestMonitorCollectProxmoxGuestDockerInventory_AcceptsLastingEmptyReport(t *testing.T) {
+	monitor := newTestMonitor(t)
+	const agentID = "proxmox-lxc-docker:pve-a:node-a:101"
+	collector := &mockDockerInventoryCollector{reports: map[int]agentsdocker.Report{}}
+	monitor.SetDockerInventoryCollector(collector)
+	web := agentsdocker.Container{ID: "docker-1", Name: "web", Image: "nginx:latest", State: "running", Status: "Up 1 minute"}
+	poll := func(containers ...agentsdocker.Container) models.DockerHost {
+		t.Helper()
+		collector.reports[101] = agentsdocker.Report{
+			Agent:      agentsdocker.AgentInfo{ID: agentID, Type: "unified", IntervalSeconds: 30},
+			Host:       agentsdocker.HostInfo{Hostname: "ct-web", Name: "web-lxc", Runtime: "docker", DockerVersion: "26.1.4"},
+			Containers: containers,
+			Timestamp:  time.Now().UTC(),
+		}
+		monitor.CollectProxmoxGuestDockerInventory(context.Background(), []models.Container{
+			{ID: "pve-a:node-a:101", VMID: 101, Name: "web-lxc", Node: "node-a", Status: "running", HasDocker: true},
+		})
+		hosts := monitor.state.GetDockerHosts()
+		if len(hosts) != 1 {
+			t.Fatalf("expected one docker host, got %d", len(hosts))
+		}
+		return hosts[0]
+	}
+	wait := func() {
+		for id, since := range monitor.dockerEmptyInventorySince {
+			monitor.dockerEmptyInventorySince[id] = since.Add(-dockerEmptyInventoryGrace)
+		}
+	}
+
+	poll(web)
+	if host := poll(); len(host.Containers) != 1 {
+		t.Fatalf("one empty report wiped the containers: %+v", host.Containers)
+	}
+	wait()
+	poll(web) // The containers came back, so the next empty report starts over.
+	seen := poll()
+	if len(seen.Containers) != 1 {
+		t.Fatalf("an earlier empty report counted after containers returned: %+v", seen.Containers)
+	}
+	wait()
+	time.Sleep(5 * time.Millisecond)
+	host := poll()
+	if len(host.Containers) != 0 {
+		t.Fatalf("removed containers stay listed: %+v", host.Containers)
+	}
+	if !host.LastSeen.After(seen.LastSeen) {
+		t.Fatalf("host stopped checking in: %s, was %s", host.LastSeen, seen.LastSeen)
 	}
 }
 

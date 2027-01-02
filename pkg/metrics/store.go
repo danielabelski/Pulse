@@ -415,7 +415,12 @@ type Store struct {
 	startupHook func()
 	// openedWithExpiredRaw records, before any new write, that the database held
 	// raw readings which startup retention is about to delete.
-	openedWithExpiredRaw   bool
+	openedWithExpiredRaw bool
+	// retentionCheckedAt is when the clock was last compared by retentionPass,
+	// and retentionCheckedWall what it then said, without a monotonic reading.
+	// Only the maintenance worker uses them.
+	retentionCheckedAt     time.Time
+	retentionCheckedWall   time.Time
 	clusteredMigrationHook func(string)
 }
 
@@ -1283,8 +1288,9 @@ func (s *Store) runStartupMaintenance() {
 	// Run retention before the deferred auto-vacuum conversion so restart
 	// cleanup trims stale rows and redundant-index pages before SQLite
 	// potentially rewrites the file.
-	s.runRetention()
-	s.runAvailabilityRetention()
+	s.retentionCheckedAt = start
+	s.retentionCheckedWall = s.newestSampleTime(start)
+	s.retentionPass()
 	s.migrateAutoVacuum(ctx)
 
 	log.Info().Dur("duration", time.Since(start)).Msg("Deferred metrics startup maintenance completed")
@@ -3404,8 +3410,7 @@ func (s *Store) maintenanceWorker() {
 			s.runRollup()
 
 		case <-retentionTicker.C:
-			s.runRetention()
-			s.runAvailabilityRetention()
+			s.retentionPass()
 		}
 	}
 }
@@ -3444,7 +3449,8 @@ func (s *Store) runRollup() {
 // combinations at once, replacing the previous N+1 pattern (candidate discovery
 // query + per-candidate INSERT transaction).
 func (s *Store) rollupTier(fromTier, toTier Tier, bucketSize, minAge time.Duration) bool {
-	cutoff := time.Now().Add(-minAge).Unix()
+	now := time.Now()
+	cutoff := now.Add(-minAge).Unix()
 	bucketSecs := int64(bucketSize.Seconds())
 	if bucketSecs <= 0 {
 		return true
@@ -3462,7 +3468,38 @@ func (s *Store) rollupTier(fromTier, toTier Tier, bucketSize, minAge time.Durati
 			_ = s.setMetaInt(metaKey, lastBucket)
 		}
 	}
+	if lastBucket > now.Unix() {
+		// The clock was ahead when this was saved, and has been corrected.
+		// Waiting for it to catch up would let retention delete every sample
+		// in between before it is summarised, so go on from the newest summary
+		// that lies in the past. The saved checkpoint stays until a window is
+		// processed: a clock that is wrong now, and behind, is put right soon.
+		maxTs, _ := s.maxTimestampBefore(toTier, cutoffBucket)
+		lastBucket = (maxTs / bucketSecs) * bucketSecs
+	}
 
+	if lastBucket > cutoffBucket {
+		// The clock ran ahead and was corrected. Waiting for real time to reach
+		// the checkpoint would let retention delete samples that were never
+		// rolled up, so resume from the newest rolled up bucket that is not
+		// ahead of the cutoff. Buckets that already exist are left as they are.
+		resumeFrom, ok := s.newestTimestampUpTo(toTier, cutoffBucket)
+		if !ok {
+			return false
+		}
+		resumeFrom = (resumeFrom / bucketSecs) * bucketSecs
+		log.Warn().
+			Str("from", string(fromTier)).
+			Str("to", string(toTier)).
+			Time("checkpoint", time.Unix(lastBucket, 0)).
+			Time("resume_from", time.Unix(resumeFrom, 0)).
+			Msg("Metrics rollup checkpoint is ahead of the clock, moving it back")
+		if err := s.setMetaInt(metaKey, resumeFrom); err != nil {
+			log.Warn().Err(err).Str("tier", string(fromTier)).Msg("Failed to persist rollup checkpoint")
+			return false
+		}
+		lastBucket = resumeFrom
+	}
 	if cutoffBucket <= lastBucket {
 		return true
 	}
@@ -3675,6 +3712,10 @@ func (s *Store) setMetaInt(key string, value int64) error {
 }
 
 func (s *Store) getMaxTimestampForTier(tier Tier) (int64, bool) {
+	return s.maxTimestampBefore(tier, math.MaxInt64)
+}
+
+func (s *Store) maxTimestampBefore(tier Tier, before int64) (int64, bool) {
 	if s.baseMaintContext().Err() != nil {
 		return 0, false
 	}
@@ -3682,11 +3723,14 @@ func (s *Store) getMaxTimestampForTier(tier Tier) (int64, bool) {
 	defer cancel()
 
 	var maxTs sql.NullInt64
-	query := "SELECT MAX(timestamp) FROM metrics WHERE tier = ?1"
+	query := "SELECT MAX(timestamp) FROM metrics WHERE tier = ?1 AND timestamp < ?2"
+	params := []any{string(tier), before}
 	if s.metricsLayout() == metricsByTimeBlock {
-		query += " AND time_block = (SELECT MAX(time_block) FROM metrics WHERE tier = ?1)"
+		query += ` AND time_block = (SELECT time_block FROM metrics WHERE tier = ?1 AND time_block <= ?3
+			AND timestamp < ?2 ORDER BY time_block DESC LIMIT 1)`
+		params = append(params, metricBlock(tier, before))
 	}
-	if err := s.db.QueryRowContext(ctx, query, string(tier)).Scan(&maxTs); err != nil {
+	if err := s.db.QueryRowContext(ctx, query, params...).Scan(&maxTs); err != nil {
 		log.Warn().Err(err).Str("tier", string(tier)).Msg("Failed to read metrics max timestamp")
 		return 0, false
 	}
@@ -3694,6 +3738,30 @@ func (s *Store) getMaxTimestampForTier(tier Tier) (int64, bool) {
 		return 0, false
 	}
 	return maxTs.Int64, true
+}
+
+// newestTimestampUpTo returns the newest timestamp in the tier that is not
+// after limit, or zero when there is none. ok is false if the read failed.
+func (s *Store) newestTimestampUpTo(tier Tier, limit int64) (ts int64, ok bool) {
+	if s.baseMaintContext().Err() != nil {
+		return 0, false
+	}
+	ctx, cancel := s.newMaintContext(maintenanceReadTimeout)
+	defer cancel()
+
+	var newest sql.NullInt64
+	query := "SELECT MAX(timestamp) FROM metrics WHERE tier = ?1 AND timestamp <= ?2"
+	params := []any{string(tier), limit}
+	if s.metricsLayout() == metricsByTimeBlock {
+		query += ` AND time_block = (SELECT time_block FROM metrics WHERE tier = ?1 AND time_block <= ?3
+            AND timestamp <= ?2 ORDER BY time_block DESC LIMIT 1)`
+		params = append(params, metricBlock(tier, limit))
+	}
+	if err := s.db.QueryRowContext(ctx, query, params...).Scan(&newest); err != nil {
+		log.Warn().Err(err).Str("tier", string(tier)).Msg("Failed to read newest metrics timestamp")
+		return 0, false
+	}
+	return newest.Int64, true
 }
 
 // MaxTimestampsForTier returns the newest stored timestamp for every series
@@ -3721,6 +3789,42 @@ func (s *Store) MaxTimestampsForTier(tier Tier) (map[SeriesKey]time.Time, error)
 		coverage[key] = time.Unix(ts, 0).UTC()
 	}
 	return coverage, rows.Err()
+}
+
+// retentionClockTolerance is how far the clock may move beyond the time that
+// really passed before retentionPass waits for its next turn.
+const retentionClockTolerance = 6 * time.Hour
+
+// retentionPass deletes expired data, unless the clock has just leapt forward.
+// A board without a clock battery can start years ahead, and history that is
+// deleted in the minute before the time is corrected is gone for good. If the
+// clock still says the same an hour later, or Pulse was simply off for long,
+// the next pass deletes as usual.
+func (s *Store) retentionPass() {
+	now := time.Now()
+	leap := now.Round(0).Sub(s.retentionCheckedWall) - now.Sub(s.retentionCheckedAt)
+	s.retentionCheckedAt, s.retentionCheckedWall = now, now.Round(0)
+	if leap > retentionClockTolerance {
+		log.Info().Dur("ahead", leap).Msg("The clock is far ahead of the last metrics; keeping old metrics until the next cleanup")
+		return
+	}
+	s.runRetention()
+	s.runAvailabilityRetention()
+}
+
+// newestSampleTime returns the time of the newest sample before now, or now if
+// there is none.
+func (s *Store) newestSampleTime(now time.Time) time.Time {
+	newest := int64(0)
+	for _, tier := range []Tier{TierRaw, TierMinute, TierHourly, TierDaily} {
+		if at, ok := s.maxTimestampBefore(tier, now.Unix()); ok {
+			newest = max(newest, at)
+		}
+	}
+	if newest == 0 {
+		return now.Round(0)
+	}
+	return time.Unix(newest, 0)
 }
 
 // runRetention deletes data older than retention period

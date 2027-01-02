@@ -762,7 +762,7 @@ func TestProxmoxSetup_RunForType(t *testing.T) {
 	}))
 	defer server.Close()
 
-	p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, server.URL, "token", "pve", "host", "", "", false)
+	p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, server.URL, "token", "pve", "host", "", t.TempDir(), false)
 	p.retryBackoffs = []time.Duration{}
 	expectedTokenID = fmt.Sprintf("%s!%s", proxmoxUserPVE, p.monitorTokenName())
 
@@ -1024,7 +1024,7 @@ func TestProxmoxSetup_BackupsFromPBSNarrowsRegisteredToken(t *testing.T) {
 				return "", nil
 			}
 			p := NewProxmoxSetup(zerolog.Nop(), server.Client(), &uidOverrideCollector{SystemCollector: mc, uid: tc.uid},
-				server.URL, "token", "pve", "host", "", "", false).WithBackupsFromPBS(tc.option)
+				server.URL, "token", "pve", "host", "", t.TempDir(), false).WithBackupsFromPBS(tc.option)
 			p.retryBackoffs = []time.Duration{}
 
 			if res, err := p.runForType(context.Background(), "pve"); err != nil || res != nil {
@@ -1199,6 +1199,31 @@ func TestProxmoxSetup_ProbePVEPrivilege_ReturnsFalseOnAddError(t *testing.T) {
 	}
 }
 
+// Roles are shared by a cluster, so another node's probe can hold the name.
+func TestMonitorRoleKeepsPrivilegesWhenAProbeRoleExists(t *testing.T) {
+	var privileges string
+	collector := &mockCollector{commandCombinedOutputFn: func(_ context.Context, _ string, arg ...string) (string, error) {
+		if len(arg) < 3 || arg[0] != "role" {
+			return "", nil
+		}
+		if arg[1] == "add" && strings.HasPrefix(arg[2], "PulseTmpPrivCheck_") {
+			if strings.Contains(arg[2], "GuestAgent") {
+				return "invalid privilege", fmt.Errorf("exit status 255")
+			}
+			return "role '" + arg[2] + "' already exists", fmt.Errorf("exit status 255")
+		}
+		if arg[1] == "modify" {
+			privileges = arg[len(arg)-1]
+		}
+		return "", nil
+	}}
+	setup := &ProxmoxSetup{logger: zerolog.Nop(), collector: collector}
+	setup.configurePVEPermissions(context.Background(), "pulse-monitor@pve!pulse-node-1")
+	if privileges != "Sys.Audit,VM.Monitor,Datastore.Audit" {
+		t.Fatalf("PulseMonitor privileges = %q, want every supported one", privileges)
+	}
+}
+
 func TestProxmoxSetup_ConfigurePVEPermissions_PrefersGuestAgentPrivileges(t *testing.T) {
 	mc := &mockCollector{}
 	var pulseMonitorPrivs string
@@ -1344,7 +1369,7 @@ func TestProxmoxSetup_RunAll(t *testing.T) {
 		}))
 		defer server.Close()
 
-		p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, server.URL, "token", "", "host", "", "", false)
+		p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, server.URL, "token", "", "host", "", t.TempDir(), false)
 		p.retryBackoffs = []time.Duration{}
 		expectedPVETokenID = fmt.Sprintf("%s!%s", proxmoxUserPVE, p.monitorTokenName())
 		expectedPBSTokenID = fmt.Sprintf("%s!%s", proxmoxUserPBS, p.monitorTokenName())
@@ -1374,7 +1399,7 @@ func TestProxmoxSetup_RunAll(t *testing.T) {
 	})
 
 	t.Run("forced type", func(t *testing.T) {
-		p := NewProxmoxSetup(zerolog.Nop(), http.DefaultClient, mc, "https://pulse", "token", "pbs", "host", "", "", false)
+		p := NewProxmoxSetup(zerolog.Nop(), http.DefaultClient, mc, "https://pulse", "token", "pbs", "host", "", t.TempDir(), false)
 		p.retryBackoffs = []time.Duration{} // disable retries so registration fails immediately in test
 		mc.statFn = func(name string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 		mc.commandCombinedOutputFn = func(ctx context.Context, name string, arg ...string) (string, error) {
@@ -1557,7 +1582,7 @@ func TestProxmoxSetup_RunAll(t *testing.T) {
 	})
 
 	t.Run("invalid forced type returns error", func(t *testing.T) {
-		p := NewProxmoxSetup(zerolog.Nop(), http.DefaultClient, mc, "https://pulse", "token", "invalid", "host", "", "", false)
+		p := NewProxmoxSetup(zerolog.Nop(), http.DefaultClient, mc, "https://pulse", "token", "invalid", "host", "", t.TempDir(), false)
 		if _, err := p.RunAll(context.Background()); err == nil || !strings.Contains(err.Error(), "invalid proxmox type") {
 			t.Fatalf("expected proxmox type validation error, got %v", err)
 		}
@@ -1565,12 +1590,15 @@ func TestProxmoxSetup_RunAll(t *testing.T) {
 }
 
 func TestIsTypeRegistered_Legacy(t *testing.T) {
+	// A real directory of its own: a match records the type there.
+	stateDir := t.TempDir()
+	legacyState := filepath.Join(stateDir, "proxmox-registered")
 	mc := &mockCollector{}
-	p := &ProxmoxSetup{collector: mc, stateDir: "/var/lib/pulse-agent"}
+	p := &ProxmoxSetup{collector: mc, stateDir: stateDir}
 
 	t.Run("legacy state file exists and pve installed", func(t *testing.T) {
 		mc.statFn = func(name string) (os.FileInfo, error) {
-			if name == "/var/lib/pulse-agent/proxmox-registered" {
+			if name == legacyState {
 				return nil, nil
 			}
 			return nil, os.ErrNotExist
@@ -1588,7 +1616,7 @@ func TestIsTypeRegistered_Legacy(t *testing.T) {
 
 	t.Run("legacy state file exists and pbs only", func(t *testing.T) {
 		mc.statFn = func(name string) (os.FileInfo, error) {
-			if name == "/var/lib/pulse-agent/proxmox-registered" {
+			if name == legacyState {
 				return nil, nil
 			}
 			return nil, os.ErrNotExist
@@ -1606,7 +1634,7 @@ func TestIsTypeRegistered_Legacy(t *testing.T) {
 
 	t.Run("legacy exists but no products found", func(t *testing.T) {
 		mc.statFn = func(name string) (os.FileInfo, error) {
-			if name == "/var/lib/pulse-agent/proxmox-registered" {
+			if name == legacyState {
 				return nil, nil
 			}
 			return nil, os.ErrNotExist
@@ -1769,7 +1797,7 @@ func TestProxmoxSetup_Run_TopLevel(t *testing.T) {
 		}))
 		defer server.Close()
 
-		p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, server.URL, "token", "", "host", "", "", false)
+		p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, server.URL, "token", "", "host", "", t.TempDir(), false)
 		p.retryBackoffs = []time.Duration{}
 		mc.lookPathFn = func(file string) (string, error) {
 			if file == "pvesh" {
@@ -1798,7 +1826,7 @@ func TestProxmoxSetup_Run_TopLevel(t *testing.T) {
 		}))
 		defer server.Close()
 
-		p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, "not-a-url", "token", "", "host", "", "", false)
+		p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, "not-a-url", "token", "", "host", "", t.TempDir(), false)
 		if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "invalid pulse URL") {
 			t.Fatalf("expected pulse URL validation error, got %v", err)
 		}
@@ -1831,7 +1859,7 @@ func TestProxmoxSetup_Run_TopLevel(t *testing.T) {
 		}))
 		defer noTokenServer.Close()
 
-		p := NewProxmoxSetup(zerolog.Nop(), noTokenServer.Client(), mc, noTokenServer.URL, " ", "", "host", "", "", false)
+		p := NewProxmoxSetup(zerolog.Nop(), noTokenServer.Client(), mc, noTokenServer.URL, " ", "", "host", "", t.TempDir(), false)
 		p.retryBackoffs = []time.Duration{}
 		mc.lookPathFn = func(file string) (string, error) {
 			if file == "pvesh" {
@@ -1867,7 +1895,7 @@ func TestProxmoxSetup_Run_TopLevel(t *testing.T) {
 		}))
 		defer server.Close()
 
-		p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, server.URL, "token", "bad", "host", "", "", false)
+		p := NewProxmoxSetup(zerolog.Nop(), server.Client(), mc, server.URL, "token", "bad", "host", "", t.TempDir(), false)
 		if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "invalid proxmox type") {
 			t.Fatalf("expected proxmox type validation error, got %v", err)
 		}

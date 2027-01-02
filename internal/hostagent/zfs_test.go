@@ -1,6 +1,10 @@
 package hostagent
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	agentshost "github.com/rcourtman/pulse-go-rewrite/pkg/agents/host"
@@ -160,6 +164,49 @@ func TestPoolForSMARTEntryMatchesSASLink(t *testing.T) {
 	}
 }
 
+// annotateFakeZpools runs pool collection and SMART annotation against zpool
+// output with one member per pool.
+func annotateFakeZpools(t *testing.T, members map[string]string, disks []agentshost.DiskSMART) []agentshost.DiskSMART {
+	t.Helper()
+	origPaths, origStat, origRun := commonZpoolPaths, zpoolStat, zpoolRun
+	t.Cleanup(func() { commonZpoolPaths, zpoolStat, zpoolRun = origPaths, origStat, origRun })
+	commonZpoolPaths = []string{filepath.Join(t.TempDir(), "zpool")} // absolute on every system
+	zpoolStat = func(string) (os.FileInfo, error) { return nil, nil }
+	zpoolRun = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "list" {
+			names := make([]string, 0, len(members))
+			for name := range members {
+				names = append(names, name)
+			}
+			return []byte(strings.Join(names, "\n") + "\n"), nil
+		}
+		pool := args[len(args)-1]
+		return []byte("config:\n\tNAME STATE\n\t" + pool + " ONLINE 0 0 0\n\t  " + members[pool] + " ONLINE 0 0 0\nerrors: none\n"), nil
+	}
+	pools, err := ZFSDiskPoolMap(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := append([]agentshost.DiskSMART(nil), disks...)
+	annotateSMARTWithZFSPools(result, pools)
+	return result
+}
+
+// The number in ada1 is the disk, not a partition.
+func TestZFSPoolsOnWholeFreeBSDDisks(t *testing.T) {
+	members := map[string]string{"tank": "/dev/ada1", "backup": "/dev/ada2", "boot": "/dev/ada0p3"}
+	want := map[string]string{"ada0": "boot", "ada1": "tank", "ada2": "backup", "ada5": ""}
+	// Map order used to decide the pool, so one pass could be right by luck.
+	for range 50 {
+		disks := annotateFakeZpools(t, members, []agentshost.DiskSMART{{Device: "ada0"}, {Device: "ada1"}, {Device: "ada2"}, {Device: "ada5"}})
+		for _, disk := range disks {
+			if disk.Pool != want[disk.Device] {
+				t.Fatalf("%s is shown in pool %q, want %q", disk.Device, disk.Pool, want[disk.Device])
+			}
+		}
+	}
+}
+
 func TestStripZFSPartitionSuffix(t *testing.T) {
 	t.Parallel()
 	cases := map[string]string{
@@ -168,12 +215,62 @@ func TestStripZFSPartitionSuffix(t *testing.T) {
 		"nvme0n1":              "nvme0n1",
 		"nvme0n1p1":            "nvme0n1",
 		"nvme10n1p3":           "nvme10n1",
+		"xvda2":                "xvda",
+		"ada1":                 "ada1",
+		"ada0p3":               "ada0",
 		"ata-Foo_SERIAL-part3": "ata-Foo_SERIAL",
 		"":                     "",
 	}
 	for in, want := range cases {
 		if got := stripZFSPartitionSuffix(in); got != want {
 			t.Fatalf("stripZFSPartitionSuffix(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TrueNAS builds pools on partition UUIDs, and others use WWN or controller
+// path links. None of these names the disk.
+func TestZFSDiskPoolMapFollowsDeviceLinks(t *testing.T) {
+	origPaths, origStat, origRun, origResolve := commonZpoolPaths, zpoolStat, zpoolRun, resolveZFSMemberLink
+	t.Cleanup(func() {
+		commonZpoolPaths, zpoolStat, zpoolRun, resolveZFSMemberLink = origPaths, origStat, origRun, origResolve
+	})
+	commonZpoolPaths = []string{filepath.Join(t.TempDir(), "zpool")} // absolute on every system
+	zpoolStat = func(string) (os.FileInfo, error) { return nil, nil }
+	zpoolRun = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "list" {
+			return []byte("tank\n"), nil
+		}
+		return []byte(`  pool: tank
+config:
+
+	NAME                                                            STATE     READ WRITE CKSUM
+	tank                                                            ONLINE       0     0     0
+	  raidz1-0                                                      ONLINE       0     0     0
+	    /dev/disk/by-partuuid/8a5e1f2c-93a1-4f0e-b7a4-2b9a1c0d3e4f  ONLINE       0     0     0
+	    /dev/disk/by-id/wwn-0x5000c500a1b2c3d4-part1                ONLINE       0     0     0
+	    /dev/disk/by-partuuid/00000000-dead-4f0e-b7a4-2b9a1c0d3e4f  UNAVAIL      0     0     0
+
+errors: No known data errors
+`), nil
+	}
+	resolveZFSMemberLink = func(path string) (string, error) {
+		switch path {
+		case "/dev/disk/by-partuuid/8a5e1f2c-93a1-4f0e-b7a4-2b9a1c0d3e4f":
+			return "/dev/sda2", nil
+		case "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4-part1":
+			return "/dev/nvme0n1p1", nil
+		}
+		return "", os.ErrNotExist
+	}
+
+	pools, err := ZFSDiskPoolMap(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, device := range []string{"sda", "nvme0n1"} {
+		if pools[device] != "tank" {
+			t.Errorf("%s pool = %q, want tank", device, pools[device])
 		}
 	}
 }

@@ -18,6 +18,10 @@
 
 ## Purpose
 
+### A permission list keeps unconditional grants (1 January 2027)
+
+A user's permission list treats two grants for the same action, resource and effect as one only when their conditions are the same too. An unconditional grant is listed beside a conditional one. Access decisions never used this list and are unchanged.
+
 ### Security and privacy settings lead with what to know first (27 December 2026)
 
 Usage data says on the page that Pulse sends it, what is sent, including the
@@ -473,15 +477,25 @@ Save/copy/download stay available until explicit dismissal or withdrawal.
 
 Before submission, the form explains immediate administrator-password and
 all-API-token replacement, including full token access and agents/automation;
-it no longer implies that old credentials last until a restart. Rotation then
-asks for confirmation in the shared `Dialog` before its single write; initial
-setup does not, because it replaces no working sign-in. Confirmed
-results say no restart is needed. `QuickSecuritySetup.transport.test.tsx` covers
-both native panel modes with the real status/API client, single writes, CSRF
+it no longer implies that old credentials last until a restart. Initial setup
+collects the required host bootstrap setup token (`X-Setup-Token` and
+`setupToken`), validates custom username and password inputs before submitting,
+and resets `Auto-Generate` submissions to `defaultUsername` so hidden custom
+username edits cannot be submitted. Rotation asks for confirmation in the
+shared `Dialog` before its single write; initial setup does not, because it
+replaces no working sign-in. Confirmed results say no restart is needed, and
+each revealed credential exposes its own accessible copy action.
+`QuickSecuritySetup.transport.test.tsx` covers both native panel modes with the
+real status/API client, bootstrap token admission, single writes, CSRF
 preparation/rejection, context cycles, late bodies/results and reveal controls.
-`apiClient.auth.test.ts` pins current/newer-reader 401 preservation. Native
-Settings-shell desktop/phone comparisons remain required. This is source/fixture
-maintenance, not actual persisted credentials, IdP or original-client recovery.
+`SecurityPostureSummary` and `securityScorePresentation.ts` also keep the
+`Export protection` posture description aligned with its `enabled` state
+(`Unprotected` whenever `exportProtected` is false, even if
+`unprotectedExportAllowed` is omitted) and expose per-row `Enabled`/`Disabled`
+screen-reader labels. `apiClient.auth.test.ts` pins current/newer-reader 401
+preservation. Native Settings-shell desktop/phone comparisons remain required.
+This is source/fixture maintenance, not actual persisted credentials, IdP or
+original-client recovery.
 
 ### SAML callback completion retains current saved-provider authority
 
@@ -2867,6 +2881,22 @@ the group and the two result counts enter the labels, never alert names,
 receiver messages or the key used to link the group. See the group
 and partial result checks in `i18n.test.ts`.
 
+### Relay settings saves take turns (1 January 2027)
+
+Every writer of the relay settings loads and saves them under one lock, and a
+settings save holds another until the client it restarts is running. A revoked
+companion token stays revoked and only one relay client remains. Proof:
+`TestRevokedCompanionTokenStaysRevokedDuringOtherRelaySaves` and
+`TestConcurrentRelaySavesLeaveOneClientToStop`.
+
+### A reloaded monitor keeps push, analysis and license (1 January 2027)
+
+Every reload builds a new monitor. It now gets the mobile push, the AI analysis
+of alerts and the license check that the first one got at startup, and request
+handlers read the current monitor under its lock. Proof:
+`TestReloadedMonitorKeepsPushAnalysisAndLicense` and
+`TestMonitorReadersDoNotRaceWithAReload`.
+
 ## Forbidden Paths
 
 Removing the helper's private network globally or for an unproved platform in order to reach pmxcfs is forbidden. Partial telemetry does not justify root/sudo fallback, caller-selected commands or paths, token exposure, wider socket families, or a healthy empty inventory after a failed list.
@@ -3025,6 +3055,12 @@ evaluation and stored roles are unchanged.
     bodies, credentials, or governed resource detail beyond what the local
     operator already holds. Regression coverage:
     `TestStartupWatchdogLogsPhaseAndStack` in `pkg/server/service_health_test.go`.
+
+17. Keep every rotated log file until its age limit. When an earlier rotation
+    already has the same timestamp, `internal/logging/logging.go` numbers the new
+    file instead of renaming onto the old one. Regression coverage:
+    `TestRollingFileWriter_RotateKeepsEarlierFileWithSameTimestamp` in
+    `internal/logging/logging_test.go`.
 
 ## Current State
 
@@ -3731,6 +3767,13 @@ as legacy and may verify against the three previously accepted encodings for
 read/export compatibility, but that result proves only the historical MAC and
 must not be represented as providing v2 boundary integrity. Startup and reads
 must not rewrite or re-sign those historical rows.
+Saving the audit webhook list and replacing its delivery workers is one
+serialized step, so events recorded meanwhile never meet a half-replaced
+delivery and the active list always matches the saved one. An event the async
+logger accepts while it is closing is either drained by its worker or written
+directly, never left in the closed queue. Proof:
+`TestSQLiteLoggerWebhookUpdatesDuringRecords` and
+`TestAsyncLoggerKeepsEventsRecordedDuringClose`.
 That shared token-management boundary now also includes
 `frontend-modern/src/utils/apiTokenPresentation.ts`, so API-token load,
 generate, and revoke errors stay on one governed customer-facing wording path
@@ -4728,13 +4771,27 @@ boundary, but the option must fail closed at validation: the agent
 ingest port stays disabled at `0`, must be a valid `1`-`65535` port, and must
 differ from both the frontend port and any HTTP redirect port. When that
 listener is active the runtime must serve only `/api/agents/*` plus the exact
-agent-owned `/api/agent/ws`, `/api/agent/version`, `/api/server/info`,
-`/install.sh`, `/install.ps1`, and `/download/pulse-agent` routes. It must never
+agent-owned `/api/agent/ws`, `/api/agent/proxmox-proxy/ws`,
+`/api/auto-register`, `/api/agent/version`, `/api/server/info`, `/install.sh`,
+`/install.ps1`, `/download/pulse-agent`, `/download/pulse-agent-helper`, and
+`/download/pulse-agent-runner` routes. It must never
 expose the web UI or management REST API through that port, so a port reachable
 from an untrusted agent network cannot widen into the operator console.
 Enabling the dedicated port is additive: the main listener keeps serving the
 agent control plane too, so the default single-port deployment and existing
 agents are unaffected.
+
+The CORS middleware, the license and SSO handlers and the security status and
+recovery handlers read the allowed origins, the public URL and the login name
+under `config.Mu` too, because a settings save, a setup or an `.env` reload
+replaces them while requests are being served.
+`TestRequestsReadLiveSettingsUnderTheConfigLock` pins this.
+
+The setup token is good for one first-run setup. Setup checks for a login again
+once it holds the auth env file lock, and refuses a second request that started
+before the first was saved. The in-memory token has its own lock, because
+setup, reset and token checks can overlap.
+`TestSecondFirstRunSetupDoesNotReplaceTheFirst` pins this.
 
 Command admission is a separate security fact from report health. A live
 session is owned by one organization, one token identity, one runtime agent ID,
@@ -6137,6 +6194,13 @@ changed public base or incompatible newly published service refuses the old
 completion. The new comparisons do no network or signing-file I/O under the
 manager lock and never transfer pending requests across trust snapshots.
 
+Metadata loaded from a URL is fetched again when a login starts: hourly, or a
+minute after the last try once an IdP response was refused. The fetch keeps the
+same outbound boundary, holds no service or manager lock and is limited to five
+seconds. A failed or unusable answer keeps the loaded trust. A changed one
+replaces it and drops requests still pending under the old trust.
+Proof: `internal/api/saml_metadata_refresh_test.go`.
+
 The existing ACS checks for current saved config/policy, assertion signatures,
 issuer/audience, request/browser binding, single use and local session effects
 are unchanged. Explicit resets still replace a prior service even for identical
@@ -6310,8 +6374,22 @@ delivery is confirmed active or the test is dismissed or superseded.
 `alertsDestinationsScopeGating.test.tsx` covers the split permissions and
 the transition back to live delivery.
 
+### Audit log for the auditor role (1 January 2027)
+
+The `GET /api/audit*` routes use `ensureAuditReadSession` instead of `ensureAdminSession`.
+Besides an administrator it admits a session or proxy user whose role allows `read` on
+`audit_logs` by name, as the built-in auditor does. A grant on `*` does not count
+(`PolicyEvaluator.AuthorizeNamed`), so viewers and operators stay out, a deny still wins,
+and an organization's own session stays out because the log covers the instance. API
+tokens follow their own rules as before. The `auditLog` capability reports the same
+answer. Audit webhooks stay with administrators.
+`internal/api/audit_read_authority_test.go` holds the role matrix.
+
 ### Tighter token and role checks (24 December 2026)
 
+- A role rule that denies the action `*` covers every action on its resource, in
+  `PolicyEvaluator.filterMatching` (`pkg/auth/policy_evaluator.go`), as a deny of `admin`
+  does. `TestDenyOfAnyActionCoversEveryAction` pins it.
 - `ensureAdminSession`, `ensureOrgAdminSession` and `requestCarriesInstanceAuthority`
   hold a proxy user without the admin role to the session rule: refused, unless an RBAC
   administrator grant applies or, on organization routes, the user manages that
@@ -6329,6 +6407,12 @@ the transition back to live delivery.
 - A token may acknowledge a Docker command only when the command's host reports with it.
 - While `sso.enc` cannot be read, an installation without another sign-in method no
   longer admits local callers. `docs/TROUBLESHOOTING.md` describes recovery.
+- A v5 `oidc.enc` written after `sso.enc` decides the legacy provider once: its secret,
+  its limits and whether it is on. The `OIDC_*` variables v5 applied over that file are
+  applied during this move. When `sso.enc` is newer and still holds v5's own copy, only
+  the `OIDC_ALLOWED_*` limits are added to it. Every v6 save sets `legacyOidcImported` in `sso.enc`, and a
+  marked file is never changed from `oidc.enc`. Proof:
+  `internal/config/sso_newer_legacy_oidc_test.go`.
 
 Proofs: `internal/api/token_and_role_checks_test.go`,
 `TestSSOLoadFailureRequiresSignInFromLoopback` in
@@ -6664,3 +6748,11 @@ Proof: `internal/telemetry/availability_push_test.go`,
 update when the host module is off. Only the authenticated primary destination counts.
 Privileges, helper checks and the data sent for updates are unchanged.
 Proof: `TestOnlyPrimaryDockerAcceptanceIsReported`.
+
+### Sign-out addresses are web addresses (1 January 2027)
+
+An OIDC provider's sign-out address must be an absolute `http` or `https` URL without a sign-in
+name or password. Pulse checks it when a provider is added or changed, and again before
+`GET /api/security/status` sends it to the browser, so imported, older and environment values are
+covered. An address that fails is left out and sign-out stays local.
+Proof: `internal/api/sso_logout_url_test.go`.

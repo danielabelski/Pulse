@@ -42,6 +42,41 @@ func TestReadWebhookResponsePropagatesRetryAfterAndDiscordResetHeader(t *testing
 				wantOK:     true,
 			},
 			{
+				name:       "429 IETF RateLimit-Reset delta seconds fallback",
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"Ratelimit-Reset": {"18.2"}},
+				want:       19 * time.Second,
+				wantOK:     true,
+			},
+			{
+				name:       "429 Unix epoch X-RateLimit-Reset fallback",
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"X-Ratelimit-Reset": {"1795251645.2"}},
+				want:       46 * time.Second,
+				wantOK:     true,
+			},
+			{
+				name:       "429 clamps far-future X-RateLimit-Reset epoch at 15m",
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"X-Ratelimit-Reset": {"1795255200"}},
+				want:       maxNotificationRetryAfter,
+				wantOK:     true,
+			},
+			{
+				name:       "429 ignores past or non-epoch X-RateLimit-Reset",
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"X-Ratelimit-Reset": {"1795251500"}},
+				want:       0,
+				wantOK:     false,
+			},
+			{
+				name:       "429 ignores small non-epoch X-RateLimit-Reset",
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"X-Ratelimit-Reset": {"120"}},
+				want:       0,
+				wantOK:     false,
+			},
+			{
 				name:       "503 HTTP-date Retry-After",
 				statusCode: http.StatusServiceUnavailable,
 				headers:    http.Header{"Retry-After": {now.Add(90 * time.Second).UTC().Format(http.TimeFormat)}},
@@ -109,6 +144,46 @@ func TestReadWebhookResponsePropagatesRetryAfterAndDiscordResetHeader(t *testing
 		gotWrapped, okWrapped := RetryAfterFromError(wrapped)
 		if !okWrapped || gotWrapped != 42*time.Second {
 			t.Fatalf("RetryAfterFromError(safeAppriseError) = (%v, %v), want (42s, true)", gotWrapped, okWrapped)
+		}
+	})
+
+	t.Run("parses bounded Discord 429 JSON retry_after without leaking body", func(t *testing.T) {
+		const discordBody = `{"message":"` + webhookResponsePrivateText + `","retry_after":64.25,"global":false}`
+		for _, tc := range []struct {
+			name, service, body, header string
+			status                      int
+			want                        time.Duration
+		}{
+			{"body used when header absent", "discord", discordBody, "", http.StatusTooManyRequests, 65 * time.Second},
+			{"body beats shorter header", "discord", discordBody, "5", http.StatusTooManyRequests, 65 * time.Second},
+			{"header beats shorter body", "discord", discordBody, "120", http.StatusTooManyRequests, 120 * time.Second},
+			{"clamps excessive body delay at 15m", "discord", `{"retry_after":999999}`, "", http.StatusTooManyRequests, maxNotificationRetryAfter},
+			{"ignores negative body delay", "discord", `{"retry_after":-3}`, "", http.StatusTooManyRequests, 0},
+			{"ignores oversized body", "discord", discordBody + strings.Repeat(" ", webhookVerdictBytes), "", http.StatusTooManyRequests, 0},
+			{"ignores non-429 status", "discord", discordBody, "", http.StatusServiceUnavailable, 0},
+			{"ignores generic service", "generic", discordBody, "", http.StatusTooManyRequests, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				headers := http.Header{}
+				if tc.header != "" {
+					headers.Set("Retry-After", tc.header)
+				}
+				result, err := readWebhookResponse(&http.Response{
+					StatusCode: tc.status,
+					Header:     headers,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				}, tc.service)
+				if err == nil {
+					t.Fatal("expected HTTP error")
+				}
+				if strings.Contains(err.Error(), webhookResponsePrivateText) {
+					t.Fatalf("response body leaked into error: %v", err)
+				}
+				got, _ := RetryAfterFromError(err)
+				if got != tc.want || result.responseBytes != int64(len(tc.body)) || ClassifyNotificationFailureError(err) != ClassFromHTTPStatus(tc.status) {
+					t.Fatalf("got delay=%v bytes=%d class=%v err=%v, want delay=%v", got, result.responseBytes, ClassifyNotificationFailureError(err), err, tc.want)
+				}
+			})
 		}
 	})
 }

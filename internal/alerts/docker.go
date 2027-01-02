@@ -374,7 +374,7 @@ func dockerRecreatedAs(alert *Alert, host models.DockerHost) (models.DockerConta
 
 // dockerRecreatedResolution tells why the alert of a container that is gone
 // closes. It is nil, an ordinary recovery, unless the container was recreated
-// and the new one still has the same problem.
+// and the new one still has the same problem, or nobody could check yet.
 func dockerRecreatedResolution(alert *Alert, host models.DockerHost) *AlertResolution {
 	container, recreated := dockerRecreatedAs(alert, host)
 	if !recreated {
@@ -383,7 +383,16 @@ func dockerRecreatedResolution(alert *Alert, host models.DockerHost) *AlertResol
 	persists := false
 	switch alert.Type {
 	case "docker-container-update":
-		persists = container.UpdateStatus == nil || container.UpdateStatus.Error != "" || container.UpdateStatus.UpdateAvailable
+		persists = container.UpdateStatus == nil || container.UpdateStatus.UpdateAvailable
+		if !persists {
+			// A pinned or locally built image has no update to wait for. Any
+			// other error is a failed check.
+			switch strings.ToLower(strings.TrimSpace(container.UpdateStatus.Error)) {
+			case "", "digest-pinned image", "local image":
+			default:
+				persists = true
+			}
+		}
 	case "docker-container-health":
 		persists = strings.EqualFold(strings.TrimSpace(container.Health), "unhealthy")
 	case "docker-container-state":
@@ -688,6 +697,12 @@ func (m *Manager) evaluateDockerService(host models.DockerHost, service models.D
 		m.clearDisabledSpecAlert(resourceID, canonicalDiscreteStateSpecID(resourceID, "update-state"), canonicalDiscreteStateStateID(resourceID, "update-state"), "docker service update state cleared")
 	}
 
+	if thresholdValue > 0 && updateSeverity != "" {
+		// Only the missing tasks are evaluated below, but the update was
+		// checked too and is still in that state.
+		m.holdAlert(canonicalDiscreteStateStateID(resourceID, "update-state"))
+	}
+
 	if thresholdValue == 0 && updateSeverity != "" {
 		spec, err := buildCanonicalDiscreteStateSpec(resourceID, serviceName, unifiedresources.ResourceTypeDockerService, updateSeverity, 1, false, "update-state",
 			[]string{"paused", "rollback_started", "rollback_paused", "rollback_failed"})
@@ -980,10 +995,11 @@ func (m *Manager) HandleDockerHostOffline(host models.DockerHost) {
 
 	m.mu.RLock()
 	alert, _ := m.getActiveAlertNoLock(alertID)
+	// Copy before unlocking: an acknowledgement may already be changing it.
+	alertCopy := cloneAlertForOutput(alert)
 	m.mu.RUnlock()
-	if alert != nil {
+	if alertCopy != nil {
 		if callbacks := m.getAlertForAICallbacks(); len(callbacks) > 0 {
-			alertCopy := cloneAlertForOutput(alert)
 			m.dispatchCallback(true, func() {
 				defer func() {
 					if r := recover(); r != nil {
@@ -1178,6 +1194,11 @@ func describeDockerContainerState(container models.DockerContainer) string {
 // days, so the exact value matters little; it has to sit between the two.
 const dockerFinishedJobMaxRun = time.Hour
 
+// dockerStartRecordedLate is how far a finish time may come before the start
+// time of the same run. Podman notes the start only once its start command has
+// returned, so a job that ends at once can finish, on paper, before it started.
+const dockerStartRecordedLate = 5 * time.Second
+
 // DockerContainerFinishedJob reports whether an exited container ended
 // its own work and is meant to stay down: it exited with code 0, was not
 // OOM killed, ran for less than dockerFinishedJobMaxRun, and has a restart
@@ -1218,7 +1239,7 @@ func DockerContainerFinishedJob(container models.DockerContainer) bool {
 		return false
 	}
 	ran := container.FinishedAt.Sub(*container.StartedAt)
-	return ran >= 0 && ran < dockerFinishedJobMaxRun
+	return ran > -dockerStartRecordedLate && ran < dockerFinishedJobMaxRun
 }
 
 // dockerCrashLoopMinUptime is how long a container that Docker restarted has to
@@ -1675,7 +1696,9 @@ func (m *Manager) checkDockerContainerMemoryLimit(host models.DockerHost, contai
 
 	// An open memory alert is about the same reading. A second alert only adds
 	// something when it is the more severe one.
-	if !m.alertOpen(buildCanonicalStateID(resourceID, resourceID+"-memory-limit")) {
+	stateID := buildCanonicalStateID(resourceID, resourceID+"-memory-limit")
+	open := m.alertOpen(stateID)
+	if !open {
 		m.mu.RLock()
 		memory, open := m.getActiveAlertNoLock(canonicalMetricStateID(resourceID, "memory"))
 		covered := open && (memory.Level == AlertLevelCritical || criticalThreshold <= 0 || limitPercent < criticalThreshold)
@@ -1690,6 +1713,12 @@ func (m *Manager) checkDockerContainerMemoryLimit(host models.DockerHost, contai
 		activation = criticalThreshold
 	}
 	recovery := max(activation-5, 0.0)
+	if open && limitPercent > recovery && limitPercent < activation {
+		// Not yet down to the recovery point, so the alert neither closes nor
+		// counts as unchecked.
+		m.holdAlert(stateID)
+		return
+	}
 	spec, err := buildCanonicalSeverityThresholdSpecWithRecovery(resourceID+"-memory-limit", resourceID, containerName, unifiedresources.ResourceTypeAppContainer, "memory-limit-percent", warnThreshold, criticalThreshold, &recovery, false)
 	if err != nil {
 		log.Warn().

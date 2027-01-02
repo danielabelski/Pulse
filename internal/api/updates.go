@@ -129,7 +129,7 @@ func (h *UpdateHandlers) HandleCheckUpdates(w http.ResponseWriter, r *http.Reque
 	info, err := h.manager.CheckForUpdatesWithOptions(ctx, updates.UpdateCheckOptions{Channel: channel, Force: force})
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to check for updates")
-		http.Error(w, "Failed to check for updates", http.StatusInternalServerError)
+		http.Error(w, updates.UpdateCheckFailureMessage(err), http.StatusInternalServerError)
 		return
 	}
 
@@ -890,6 +890,8 @@ func describeUpdateHistory(entry updates.UpdateHistoryEntry) updateHistoryRespon
 	if entry.Action == "update" && entry.Status == updates.StatusSuccess && entry.BackupPath != "" {
 		if err := updates.CheckDataCompatibility(entry.VersionFrom); err != nil {
 			response.RollbackBlockedReason = err.Error()
+		} else if err := updates.CheckRetainedBackup(entry.BackupPath); err != nil {
+			response.RollbackBlockedReason = "The backup for this update is no longer on this server, so it cannot be rolled back here."
 		}
 	}
 	return response

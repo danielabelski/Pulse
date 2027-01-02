@@ -27,6 +27,26 @@ func (e *PolicyEvaluator) Authorize(ctx context.Context, action string, resource
 	return e.AuthorizeWithAttributes(ctx, action, resource, nil)
 }
 
+// AuthorizeNamed is Authorize for a resource that access to everything does not
+// include: a permission for the resource "*" cannot allow it, but can deny it.
+func (e *PolicyEvaluator) AuthorizeNamed(ctx context.Context, action string, resource string) (bool, error) {
+	username := GetUser(ctx)
+	if username == "" {
+		return false, nil
+	}
+	permissions, err := e.getUserEffectivePermissions(username)
+	if err != nil {
+		return false, err
+	}
+	var named []Permission
+	for _, perm := range permissions {
+		if perm.Resource != "*" || perm.GetEffect() == EffectDeny {
+			named = append(named, perm)
+		}
+	}
+	return e.evaluateWithDenyPrecedence(e.filterMatching(named, action, resource), username, nil), nil
+}
+
 // AuthorizeWithAttributes checks authorization with additional attributes for ABAC.
 func (e *PolicyEvaluator) AuthorizeWithAttributes(ctx context.Context, action string, resource string, attributes map[string]string) (bool, error) {
 	username := GetUser(ctx)
@@ -88,7 +108,9 @@ func (e *PolicyEvaluator) filterMatching(permissions []Permission, action, resou
 
 	for _, perm := range permissions {
 		// Check action match
-		if !MatchesAction(perm.Action, action) {
+		// The Roles editor offers "*". As a deny it covers every action.
+		deniesAll := perm.Action == "*" && perm.GetEffect() == EffectDeny
+		if !deniesAll && !MatchesAction(perm.Action, action) {
 			continue
 		}
 

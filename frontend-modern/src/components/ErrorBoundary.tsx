@@ -4,6 +4,7 @@ import AlertTriangleIcon from 'lucide-solid/icons/alert-triangle';
 import { Button } from '@/components/shared/Button';
 import { CalloutCard } from '@/components/shared/CalloutCard';
 import { logError } from '@/utils/logger';
+import { isPageDownloadError } from '@/utils/retryDroppedRead';
 import { SectionHeader } from '@/components/shared/SectionHeader';
 
 interface ErrorBoundaryProps {
@@ -85,14 +86,6 @@ export const ErrorBoundary: Component<ErrorBoundaryProps> = (props) => {
   );
 };
 
-// A tab left open across a Pulse update still asks for the old build's page
-// files, which are gone. Each browser words the failed import differently.
-const isPageDownloadError = (error: unknown): boolean =>
-  error instanceof Error &&
-  /dynamically imported module|importing a module script failed|unable to preload css/i.test(
-    error.message,
-  );
-
 // Route-level error boundary — keeps the app shell (sidebar, header, nav) intact
 // when a page component crashes. Renders inline within the content area.
 export const RouteErrorBoundary: Component<{ children: JSX.Element }> = (props) => {
@@ -105,6 +98,7 @@ export const RouteErrorBoundary: Component<{ children: JSX.Element }> = (props) 
               <AlertTriangleIcon class="mr-3 h-10 w-10 text-red-500" aria-hidden="true" />
               <SectionHeader
                 title="This page couldn't load"
+                headingLevel={1}
                 description={
                   isPageDownloadError(error)
                     ? 'Pulse could not download it'

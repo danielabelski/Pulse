@@ -1863,6 +1863,49 @@ func TestClientRejectsOversizedJSONResponses(t *testing.T) {
 	}
 }
 
+func TestClientReadsLongLegacyRESTLists(t *testing.T) {
+	t.Parallel()
+	// Legacy REST returns every ZFS property of every entry, so a system with
+	// a few thousand snapshots or datasets answers with more than 4 MiB.
+	const entries = 1500
+	padding := strings.Repeat("p", 3000)
+	list := func(entry func(index int) map[string]any) string {
+		items := make([]map[string]any, 0, entries)
+		for index := range entries {
+			item := entry(index)
+			item["properties"] = map[string]any{"org.example:note": map[string]any{"value": padding}}
+			items = append(items, item)
+		}
+		body, err := json.Marshal(items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int64(len(body)) <= maxResponseBodyBytes {
+			t.Fatalf("list is only %d bytes", len(body))
+		}
+		return string(body)
+	}
+	responses := defaultAPIResponses()
+	responses["/api/v2.0/zfs/snapshot"] = apiResponse{body: list(func(index int) map[string]any {
+		return map[string]any{"id": fmt.Sprintf("tank/data@auto-%d", index), "dataset": "tank/data", "snapshot_name": fmt.Sprintf("auto-%d", index)}
+	})}
+	responses["/api/v2.0/pool/dataset"] = apiResponse{body: list(func(index int) map[string]any {
+		return map[string]any{"id": fmt.Sprintf("tank/data-%d", index), "name": fmt.Sprintf("tank/data-%d", index), "pool": "tank", "used": map[string]any{"parsed": 1}, "available": map[string]any{"parsed": 1}}
+	})}
+	server := newMockServer(t, responses, nil)
+	t.Cleanup(server.Close)
+	client := mustClientForServer(t, server.URL, ClientConfig{APIKey: "key"})
+
+	snapshots, err := client.GetZFSSnapshots(context.Background())
+	if err != nil || len(snapshots) != entries {
+		t.Errorf("GetZFSSnapshots() = %d entries, %v, want %d", len(snapshots), err, entries)
+	}
+	datasets, err := client.GetDatasets(context.Background())
+	if err != nil || len(datasets) != entries {
+		t.Errorf("GetDatasets() = %d entries, %v, want %d", len(datasets), err, entries)
+	}
+}
+
 func TestNewClientRejectsUnsafeURLComponents(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -2899,5 +2942,30 @@ func TestSCALE27RealtimeAggregateDiskRates(t *testing.T) {
 				t.Errorf("disk read/write = (%v, %v)/(%v, %v); want (%v, %v)/(%v, %v)", got.DiskReadRate, got.Telemetry.DiskRead, got.DiskWriteRate, got.Telemetry.DiskWrite, tc.read, tc.hasRead, tc.write, tc.hasWrite)
 			}
 		})
+	}
+}
+
+func TestTimesPastYear9999KeepSnapshotAndHistoryEncodable(t *testing.T) {
+	t.Parallel()
+	responses := defaultAPIResponses()
+	responses["/api/v2.0/alert/list"] = apiResponse{
+		body: `[{"id":"a1","level":"WARNING","formatted":"Disk temp high","source":"DiskService","dismissed":false,"datetime":{"$date":1707400000000000}}]`,
+	}
+	server := newMockServer(t, responses, nil)
+	t.Cleanup(server.Close)
+	snapshot, err := mustClientForServer(t, server.URL, ClientConfig{APIKey: "api-key"}).FetchSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("FetchSnapshot() error = %v", err)
+	}
+	if len(snapshot.Alerts) != 1 || snapshot.Alerts[0].Message != "Disk temp high" {
+		t.Fatalf("alerts = %+v, want the alert kept", snapshot.Alerts)
+	}
+	if _, err := json.Marshal(snapshot); err != nil {
+		t.Errorf("encode snapshot: %v", err)
+	}
+
+	response := trueNASReportingGetDataResponse{Legend: []string{"time", "usage"}, Data: []any{[]any{json.Number("1707400000000000"), json.Number("5")}}}
+	if at, _, ok := reportingRow(response, 0); ok {
+		t.Errorf("row at %s accepted", at)
 	}
 }

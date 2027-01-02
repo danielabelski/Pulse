@@ -3630,8 +3630,9 @@ func (rr *ResourceRegistry) ingestRecordWithPrecomputed(source DataSource, sourc
 	resource.Sources = singleDataSourceSlice(source)
 	sighting := resource.SourceStatus[source]
 	// Only continuity can describe an enrolled agent awaiting a report in the
-	// current monitor generation. Its old receipt is a deadline, not a sighting.
-	if !(onlyMissing && source == SourceAgent && sighting.Status == "pending") {
+	// current monitor generation, or one that went quiet before it. Its old
+	// receipt is a deadline, not a sighting.
+	if !(onlyMissing && source == SourceAgent && (sighting.Status == "pending" || sighting.Status == "stale")) {
 		sighting.Status = sourceSightingStatus(resource.LastSeen)
 	}
 	sighting.LastSeen = resource.LastSeen
@@ -5049,6 +5050,7 @@ func (rr *ResourceRegistry) mergeInto(existing *Resource, incoming Resource, sou
 			}
 			if previous.Wearout >= 0 {
 				existing.PhysicalDisk.Wearout = previous.Wearout
+				existing.PhysicalDisk.WearoutSpent = physicalDiskWearoutSpent(previous)
 			}
 			if previous.SMART != nil {
 				existing.PhysicalDisk.SMART = cloneSMARTMeta(previous.SMART)
@@ -5708,6 +5710,8 @@ func mergePhysicalDiskData(existing *PhysicalDiskMeta, incoming *PhysicalDiskMet
 	}
 
 	merged := *existing
+	// The incoming type may name only the link, so decide this from the old one.
+	merged.WearoutSpent = physicalDiskWearoutSpent(existing)
 	if shouldReplacePhysicalDiskDevPath(merged.DevPath, incoming.DevPath) {
 		merged.DevPath = incoming.DevPath
 	}
@@ -5740,6 +5744,7 @@ func mergePhysicalDiskData(existing *PhysicalDiskMeta, incoming *PhysicalDiskMet
 	}
 	if incoming.Wearout >= 0 && (merged.Wearout < 0 || incoming.SMART != nil || merged.SMART == nil) {
 		merged.Wearout = incoming.Wearout
+		merged.WearoutSpent = physicalDiskWearoutSpent(incoming)
 	}
 	if incoming.Temperature > 0 && (merged.Temperature == 0 || incoming.SMART != nil || merged.SMART == nil) {
 		merged.Temperature = incoming.Temperature

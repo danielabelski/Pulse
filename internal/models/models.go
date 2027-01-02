@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -586,6 +587,10 @@ type Host struct {
 	// UnraidUnavailable records that this report's Unraid section is missing
 	// because the agent could not read it. Not persisted or served.
 	UnraidUnavailable bool `json:"-"`
+
+	// NetworkDisks names the network-attached drives this report's agent left
+	// out of SMART collection. Not persisted or served.
+	NetworkDisks []string `json:"-"`
 }
 
 // HostPackageUpdateStatus is the server-side normalized package posture
@@ -2066,6 +2071,8 @@ type KubernetesPod struct {
 	// a known node denominator. These flags belong to this report only.
 	UsageCPUPercentValid    bool `json:"-"`
 	UsageMemoryPercentValid bool `json:"-"`
+	// NetworkSampledAt is when the kubelet read the network counters, or zero.
+	NetworkSampledAt time.Time `json:"-"`
 }
 
 func (p KubernetesPod) NormalizeCollections() KubernetesPod {
@@ -2098,6 +2105,8 @@ type KubernetesDeployment struct {
 	ReadyReplicas      int32             `json:"readyReplicas,omitempty"`
 	AvailableReplicas  int32             `json:"availableReplicas,omitempty"`
 	ObservedGeneration int64             `json:"observedGeneration,omitempty"`
+	Reason             string            `json:"reason,omitempty"`
+	Message            string            `json:"message,omitempty"`
 	Labels             map[string]string `json:"labels,omitempty"`
 }
 
@@ -2226,6 +2235,7 @@ type KubernetesJob struct {
 	UID                string            `json:"uid"`
 	Name               string            `json:"name"`
 	Namespace          string            `json:"namespace"`
+	Phase              string            `json:"phase,omitempty"`
 	DesiredCompletions int32             `json:"desiredCompletions,omitempty"`
 	Succeeded          int32             `json:"succeeded,omitempty"`
 	Failed             int32             `json:"failed,omitempty"`
@@ -2369,6 +2379,7 @@ type KubernetesPersistentVolumeClaim struct {
 	Name           string            `json:"name"`
 	Namespace      string            `json:"namespace"`
 	Phase          string            `json:"phase,omitempty"`
+	Reason         string            `json:"reason,omitempty"`
 	StorageClass   string            `json:"storageClass,omitempty"`
 	RequestedBytes int64             `json:"requestedBytes,omitempty"`
 	CapacityBytes  int64             `json:"capacityBytes,omitempty"`
@@ -2641,6 +2652,8 @@ type KubernetesHorizontalPodAutoscaler struct {
 	CurrentReplicas int32             `json:"currentReplicas,omitempty"`
 	DesiredReplicas int32             `json:"desiredReplicas,omitempty"`
 	MetricTypes     []string          `json:"metricTypes,omitempty"`
+	Reason          string            `json:"reason,omitempty"`
+	Message         string            `json:"message,omitempty"`
 	CreatedAt       time.Time         `json:"createdAt,omitempty"`
 	Labels          map[string]string `json:"labels,omitempty"`
 }
@@ -2854,6 +2867,9 @@ type Storage struct {
 	LastSeen  time.Time `json:"lastSeen,omitzero"` // when the owning poller last delivered this entry; zero = never seen
 	ZFSPool   *ZFSPool  `json:"zfsPool,omitempty"` // ZFS pool details if this is ZFS storage
 	ZFSUnread bool      `json:"-"`                 // the node's ZFS pools could not be read, so ZFSPool says nothing about their health
+	// CephSource is the CephCluster.Source of a Ceph pool, empty for any other
+	// storage. An agent's pool has a hostname in Instance, not a connection.
+	CephSource string `json:"-"`
 }
 
 func CephPoolStorageID(instanceName, poolName string) string {
@@ -2930,6 +2946,8 @@ func StorageFromCephPool(cluster CephCluster, pool CephPool) Storage {
 		Enabled:  true,
 		Active:   true,
 		LastSeen: cluster.LastUpdated,
+
+		CephSource: normalizeCephClusterSource(cluster.Source, cluster.Instance, ""),
 	}
 }
 
@@ -3143,8 +3161,11 @@ type PhysicalDisk struct {
 	// host agent's SMART row describes, so the PVE disk poller pairs neither
 	// that row nor an earlier poll's record, which held its readings, with
 	// it. Internal poll evidence, set by the same merge.
-	AgentSMARTSplit bool      `json:"-"`
-	LastChecked     time.Time `json:"lastChecked"`
+	AgentSMARTSplit bool `json:"-"`
+	// WearoutSpent marks a Wearout of 0 as a proven reading. Type alone stops
+	// proving it once an agent's link type (sata, sas) replaces ssd.
+	WearoutSpent bool      `json:"-"`
+	LastChecked  time.Time `json:"lastChecked"`
 }
 
 // PBSInstance represents a Proxmox Backup Server instance
@@ -5364,6 +5385,21 @@ func (s *State) SetDockerHostStatus(hostID, status string) bool {
 	return changed
 }
 
+// SetDockerHostIdentityConflict records that several machines report as one
+// Docker host, without touching the readings of the report that was accepted.
+func (s *State) SetDockerHostIdentityConflict(hostID string, conflict *DockerHostIdentityConflict) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.DockerHosts {
+		if s.DockerHosts[i].ID == hostID {
+			s.DockerHosts[i].IdentityConflict = cloneDockerHostIdentityConflict(conflict)
+			s.LastUpdate = time.Now()
+			return
+		}
+	}
+}
+
 // SetDockerHostHidden updates the hidden status of a docker host and returns the updated host.
 func (s *State) SetDockerHostHidden(hostID string, hidden bool) (DockerHost, bool) {
 	s.mu.Lock()
@@ -5902,6 +5938,36 @@ func (s *State) GetHosts() []Host {
 	return cloneHosts(s.Hosts)
 }
 
+// AppendHostIdentities appends one record per generic host to dst, in the same
+// order as GetHosts, carrying only what agent identity resolution compares:
+// ID, hostname, machine and token IDs, report IP, network interfaces, last report
+// time and interval, and any identity conflict. Every other field is zero.
+// Accepting a report compares it with every other host, so copying each host's
+// disks, sensors and guests there made one report cost the whole fleet (#2199).
+// The interfaces and conflict are shared with the state, which replaces them
+// rather than changing them in place. Callers must only read them.
+func (s *State) AppendHostIdentities(dst []Host) []Host {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	dst = slices.Grow(dst, len(s.Hosts))
+	for i := range s.Hosts {
+		host := &s.Hosts[i]
+		dst = append(dst, Host{
+			ID:                host.ID,
+			Hostname:          host.Hostname,
+			MachineID:         host.MachineID,
+			TokenID:           host.TokenID,
+			ReportIP:          host.ReportIP,
+			NetworkInterfaces: host.NetworkInterfaces,
+			LastSeen:          host.LastSeen,
+			IntervalSeconds:   host.IntervalSeconds,
+			IdentityConflict:  host.IdentityConflict,
+		})
+	}
+	return dst
+}
+
 // RemoveHost removes a host by ID and returns the removed entry.
 func (s *State) RemoveHost(hostID string) (Host, bool) {
 	s.mu.Lock()
@@ -6144,6 +6210,21 @@ func (s *State) SetHostStatus(hostID, status string) bool {
 		}
 	}
 	return false
+}
+
+// SetHostIdentityConflict records that several machines report as one host,
+// without touching the readings of the report that was accepted.
+func (s *State) SetHostIdentityConflict(hostID string, conflict *HostIdentityConflict) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.Hosts {
+		if s.Hosts[i].ID == hostID {
+			s.Hosts[i].IdentityConflict = cloneHostIdentityConflict(conflict)
+			s.LastUpdate = time.Now()
+			return
+		}
+	}
 }
 
 // ExpireHostTelemetry marks a host offline and clears transient operation
@@ -6436,6 +6517,46 @@ func (s *State) PBSInstanceByID(instanceID string) (PBSInstance, bool) {
 		}
 	}
 	return PBSInstance{}, false
+}
+
+// PMGInstanceByID returns a copy of the last stored reading of a PMG instance.
+func (s *State) PMGInstanceByID(instanceID string) (PMGInstance, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, instance := range s.PMGInstances {
+		if instance.ID == instanceID {
+			return clonePMGInstance(instance), true
+		}
+	}
+	return PMGInstance{}, false
+}
+
+// RemovePBSInstance removes the PBS instance with the given connection name.
+func (s *State) RemovePBSInstance(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]PBSInstance, 0, len(s.PBSInstances))
+	for _, instance := range s.PBSInstances {
+		if instance.Name != name {
+			kept = append(kept, instance)
+		}
+	}
+	s.PBSInstances = kept
+	s.LastUpdate = time.Now()
+}
+
+// RemovePMGInstance removes the PMG instance with the given connection name.
+func (s *State) RemovePMGInstance(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]PMGInstance, 0, len(s.PMGInstances))
+	for _, instance := range s.PMGInstances {
+		if instance.Name != name {
+			kept = append(kept, instance)
+		}
+	}
+	s.PMGInstances = kept
+	s.LastUpdate = time.Now()
 }
 
 // UpdatePMGInstances replaces the entire PMG instance list

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rcourtman/pulse-go-rewrite/internal/testutil/execfile"
 )
 
 // installOnTrial runs a real local update into a temporary directory and
@@ -38,7 +40,7 @@ func TestCrashingUpdateGoesBackByItself(t *testing.T) {
 		t.Run(string(goos), func(t *testing.T) {
 			dir, execPath, binary, rec, u := installOnTrial(t, goos)
 			persistPath := filepath.Join(t.TempDir(), "pulse-agent")
-			if err := os.WriteFile(persistPath, []byte("old-binary"), 0o755); err != nil {
+			if err := execfile.Write(persistPath, []byte("old-binary"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			u.syncPersistentBinaryCopy(execPath, persistPath, "test")
@@ -95,7 +97,7 @@ func TestUpdateTrialIgnoresProbesAndReplacedExecutables(t *testing.T) {
 	}
 
 	// An installer put something else there: neither count it nor undo it.
-	if err := os.WriteFile(execPath, []byte("installed by hand"), 0o755); err != nil {
+	if err := execfile.Write(execPath, []byte("installed by hand"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	RecoverCrashedUpdate(nil, &bytes.Buffer{})
@@ -167,6 +169,28 @@ func TestUpdateTrialSurvivesPowerLossBeforeSecondRename(t *testing.T) {
 	}
 	requireFile(t, execPath, "old-binary")
 	requireMissing(t, filepath.Join(dir, updateTrialFile), execPath+".backup")
+}
+
+// A disk error can leave the record empty or full of zeros.
+func TestDamagedTrialRecordDoesNotStopUpdates(t *testing.T) {
+	for name, damaged := range map[string]string{"empty": "", "zeros": "\x00\x00\x00\x00"} {
+		t.Run(name, func(t *testing.T) {
+			dir, execPath, binary, _, u := installOnTrial(t, goOSLinux)
+			trialPath := filepath.Join(dir, updateTrialFile)
+			if err := os.WriteFile(trialPath, []byte(damaged), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := u.beginUpdateTrial(execPath, execPath+".backup", "6.0.1", strings.Repeat("a", 64)); err != nil {
+				t.Fatal(err)
+			}
+			var trial updateTrial
+			if err := readUpdateRecord(trialPath, &trial); err != nil || trial.Version != "6.0.1" {
+				t.Fatalf("trial = %+v, %v", trial, err)
+			}
+			// The agent that runs now is the one known to work.
+			requireFile(t, execPath+".backup", string(binary))
+		})
+	}
 }
 
 func TestUnixRollbackWithoutHardLinks(t *testing.T) {

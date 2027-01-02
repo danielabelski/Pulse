@@ -4,6 +4,7 @@ package ai
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -863,6 +864,9 @@ type FindingsStore struct {
 	// A failed or still-running load cannot establish complete current absence
 	// for notification receipts left by an earlier process.
 	persistenceLoaded bool
+	// saveMu is held from taking a snapshot until it is written, so a slow
+	// save cannot land on top of a newer one. Taken before mu.
+	saveMu sync.Mutex
 	// Debounce save operations
 	saveTimer    *time.Timer
 	savePending  bool
@@ -1297,6 +1301,7 @@ func (s *FindingsStore) scheduleSave() {
 	s.savePending = true
 	saveDebounce := s.saveDebounce
 	s.saveTimer = time.AfterFunc(saveDebounce, func() {
+		s.saveMu.Lock()
 		s.mu.Lock()
 		s.savePending = false
 		// Make a copy for saving, excluding demo findings
@@ -1328,6 +1333,7 @@ func (s *FindingsStore) scheduleSave() {
 			} else {
 				err = persistence.SaveFindings(findingsCopy)
 			}
+			s.saveMu.Unlock()
 			if err != nil {
 				// Track the error for visibility
 				s.mu.Lock()
@@ -1344,6 +1350,8 @@ func (s *FindingsStore) scheduleSave() {
 				s.lastSaveTime = time.Now()
 				s.mu.Unlock()
 			}
+		} else {
+			s.saveMu.Unlock()
 		}
 	})
 	s.mu.Unlock()
@@ -1351,6 +1359,8 @@ func (s *FindingsStore) scheduleSave() {
 
 // ForceSave immediately saves findings (useful for shutdown)
 func (s *FindingsStore) ForceSave() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	s.mu.Lock()
 	if s.saveTimer != nil {
 		s.saveTimer.Stop()
@@ -1456,6 +1466,8 @@ func (s *FindingsStore) recordTransitionLifecycleLocked(f *Finding, typ, msg, fr
 		flapping.WindowHours,
 	)
 	if n := len(f.Lifecycle); n > 0 && f.Lifecycle[n-1].Type == FindingLifecycleFlapping {
+		// Copies handed out by Get and the saves share this slice.
+		f.Lifecycle = slices.Clone(f.Lifecycle)
 		last := &f.Lifecycle[n-1]
 		last.At = time.Now()
 		last.Message = message
@@ -1581,7 +1593,7 @@ func findingSeverityRank(severity FindingSeverity) int {
 }
 
 func sameFindingResource(a, b *Finding) bool {
-	if a == nil || b == nil {
+	if a == nil || b == nil || findingsOnDifferentNodes(a, b) {
 		return false
 	}
 	candidatesA := []string{
@@ -1603,6 +1615,17 @@ func sameFindingResource(a, b *Finding) bool {
 		}
 	}
 	return false
+}
+
+// findingsOnDifferentNodes reports whether two findings name different
+// resources on different nodes. Every Proxmox node has a storage called
+// "local", so for these a matching name says nothing. A node can be reported
+// by its short name or its full one, and those are the same node.
+func findingsOnDifferentNodes(a, b *Finding) bool {
+	idA, idB := strings.TrimSpace(a.ResourceID), strings.TrimSpace(b.ResourceID)
+	nodeA, nodeB := strings.ToLower(strings.TrimSpace(a.Node)), strings.ToLower(strings.TrimSpace(b.Node))
+	return idA != "" && idB != "" && idA != idB && nodeA != "" && nodeB != "" && nodeA != nodeB &&
+		!strings.HasPrefix(nodeA, nodeB+".") && !strings.HasPrefix(nodeB, nodeA+".")
 }
 
 func normalizedStorageFindingIdentity(value string) string {
@@ -1657,6 +1680,9 @@ func storageFindingIdentityCandidates(f *Finding) []string {
 }
 
 func sameStorageFindingIdentity(a, b *Finding) bool {
+	if a == nil || b == nil || findingsOnDifferentNodes(a, b) {
+		return false
+	}
 	if sameFindingResource(a, b) {
 		return true
 	}
@@ -1880,7 +1906,7 @@ func (s *FindingsStore) mergeEquivalentFindingLocked(existing, incoming *Finding
 	if existing.AlertIdentifier == "" && incoming.AlertIdentifier != "" {
 		existing.AlertIdentifier = incoming.AlertIdentifier
 	}
-	if existing.Node == "" && incoming.Node != "" {
+	if existing.Node == "" && incoming.ResourceID == existing.ResourceID {
 		existing.Node = incoming.Node
 	}
 	if criticality := normalizeResourceCriticality(incoming.ResourceCriticality); criticality != "" {
@@ -2080,6 +2106,11 @@ func (s *FindingsStore) Add(f *Finding) bool {
 	}
 	if exists {
 		wasResolved := existing.ResolvedAt != nil
+		// A manual rule keeps an issue from returning as well as from being new.
+		if wasResolved && s.isSuppressedInternal(existing.ResourceID, existing.Category) {
+			s.mu.Unlock()
+			return false
+		}
 		wasDismissed := existing.DismissedReason != "" || existing.Suppressed
 		if operatorStateProviderPresent || f.ResourceCriticality != "" {
 			existing.ResourceCriticality = normalizeResourceCriticality(f.ResourceCriticality)
@@ -2090,6 +2121,10 @@ func (s *FindingsStore) Add(f *Finding) bool {
 			} else {
 				existing.ResourceType = inferFindingResourceType(existing.ResourceID, existing.ResourceName)
 			}
+		}
+
+		if existing.Node == "" {
+			existing.Node = f.Node
 		}
 
 		// Check if dismissed or suppressed - only update if severity has escalated,
@@ -2143,6 +2178,8 @@ func (s *FindingsStore) Add(f *Finding) bool {
 				// dismissal itself out of the capped lifecycle, and with it the
 				// reason that decides when this finding may speak up again.
 				if n := len(existing.Lifecycle); n > 0 && existing.Lifecycle[n-1].Type == "seen_while_suppressed" {
+					// Copies handed out by Get and the saves share this slice.
+					existing.Lifecycle = slices.Clone(existing.Lifecycle)
 					existing.Lifecycle[n-1].At = existing.LastSeenAt
 				} else {
 					s.appendLifecycleLocked(existing, "seen_while_suppressed", "Re-detected while dismissed/suppressed with non-escalated severity", existing.LoopState, existing.LoopState, nil)

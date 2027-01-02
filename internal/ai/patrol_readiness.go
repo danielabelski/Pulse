@@ -30,6 +30,7 @@ const (
 	PatrolFailureCauseMalformedToolHistory       PatrolFailureCause = "malformed_tool_history"
 	PatrolFailureCauseModelUnavailable           PatrolFailureCause = "model_unavailable"
 	PatrolFailureCauseContextWindowTooSmall      PatrolFailureCause = "context_window_too_small"
+	PatrolFailureCauseOutputLimitReached         PatrolFailureCause = "output_limit_reached"
 	PatrolFailureCauseContextQualityFailed       PatrolFailureCause = "context_quality_failed"
 	PatrolFailureCauseLatencyUnsuitable          PatrolFailureCause = "latency_unsuitable"
 	PatrolFailureCauseProviderBilling            PatrolFailureCause = "provider_billing"
@@ -185,9 +186,8 @@ func (s *Service) PatrolRuntimeReadiness() PatrolConfigReadiness {
 	if s == nil {
 		return patrolConfigReadiness("", "", PatrolReadinessNotReady, PatrolFailureCauseServiceUnavailable, "Pulse Assistant runtime service is not available.")
 	}
-	s.mu.RLock()
-	cfg := s.cfg
-	s.mu.RUnlock()
+	// A copy: a Patrol mode change edits the stored config in place.
+	cfg := s.GetConfig()
 	base := EvaluatePatrolConfigReadiness(cfg)
 	if !base.Ready || cfg == nil {
 		return base

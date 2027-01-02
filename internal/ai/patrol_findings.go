@@ -110,9 +110,7 @@ func (p *PatrolService) recordFindingWithInvestigation(f *Finding, investigate b
 		// That one can have become more serious.
 		if merged := p.findings.equivalentOpen(f); merged != nil {
 			p.noticeFinding(merged, merged)
-			if p.unifiedFindingCallback != nil {
-				p.unifiedFindingCallback(merged)
-			}
+			p.pushUnifiedFinding(merged)
 		}
 		return false
 	}
@@ -134,9 +132,7 @@ func (p *PatrolService) recordFindingWithInvestigation(f *Finding, investigate b
 
 	// Keep unified store in sync even when findings transition to snoozed/dismissed/resolved.
 	// The unified UI can filter by status; losing updates here makes the patrol loop look broken.
-	if p.unifiedFindingCallback != nil {
-		p.unifiedFindingCallback(stored)
-	}
+	p.pushUnifiedFinding(stored)
 
 	if investigate {
 		// Trigger autonomous investigation if enabled and finding warrants it.
@@ -643,6 +639,9 @@ func (a *patrolFindingCreatorAdapter) CreateFinding(input tools.PatrolFindingInp
 
 	// Generate stable ID
 	id := generateFindingID(input.ResourceID, string(cat), normalizedKey)
+	if a.patrol != nil && a.patrol.findings != nil {
+		id = a.patrol.findings.continuedFindingID(id, input.ResourceID, cat, normalizedKey)
+	}
 	if a.isNewFindingID(id) {
 		return id, true, &tools.PatrolFindingAlreadyReportedError{FindingID: id}
 	}
@@ -655,6 +654,7 @@ func (a *patrolFindingCreatorAdapter) CreateFinding(input tools.PatrolFindingInp
 		ResourceID:       input.ResourceID,
 		ResourceName:     input.ResourceName,
 		ResourceType:     input.ResourceType,
+		Node:             a.storageNode(input.ResourceID),
 		Title:            input.Title,
 		Description:      input.Description,
 		Impact:           input.Impact,
@@ -720,6 +720,33 @@ func (a *patrolFindingCreatorAdapter) CreateFinding(input tools.PatrolFindingInp
 	}
 
 	return id, isNew, nil
+}
+
+// storageNode is the node a storage is on, or "" when resourceID is not a
+// storage, its node is unknown, or the nodes share it.
+func (a *patrolFindingCreatorAdapter) storageNode(resourceID string) string {
+	token := canonicalPatrolScopeToken(resourceID)
+	if token == "" {
+		return ""
+	}
+	if rs := a.snap.readState; rs != nil {
+		for _, storage := range rs.StoragePools() {
+			if canonicalPatrolScopeToken(storage.ID()) != token && canonicalPatrolScopeToken(storage.SourceID()) != token {
+				continue
+			}
+			if storage.Shared() {
+				return ""
+			}
+			return storage.Node()
+		}
+		return ""
+	}
+	for _, storage := range a.snap.Storage {
+		if canonicalPatrolScopeToken(storage.ID) == token && !storage.Shared {
+			return strings.TrimSpace(storage.Node)
+		}
+	}
+	return ""
 }
 
 // validateFindingResourceIdentity rejects a model-authored resource ID/name

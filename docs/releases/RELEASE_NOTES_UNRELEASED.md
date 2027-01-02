@@ -38,6 +38,7 @@ Most of these come from corrected readings in v6.12.0, so a change right after t
 - **A cluster node in Proxmox maintenance mode stops sending alerts.** Pulse shows it as **Maintenance** and pauses its alerts until Proxmox ends the maintenance. Its VMs and containers still alert.
 - **Disk activity may change for VMs that run a Pulse agent.** The reading now comes from the agent, so it includes passed-through disks that Proxmox does not count. If you turned on a Disk I/O alert for such a VM, it now uses this reading. Containers and VMs without an agent are unchanged.
 - **Ceph health may appear for the first time.** Pulse could not read some Ceph clusters that run an object gateway or RBD mirror.
+- **A Ceph cluster that stops answering shows a health warning.** The Pulse agent used to leave it out of its reports, so Pulse kept showing the last healthy state.
 
 #### Storage and disks
 
@@ -109,7 +110,7 @@ Most people don't need to do anything. Check these if you use single sign-on, a 
 
 - **Reverse proxy sign-in without the admin role is limited like any other user.** This only applies to Pulse Pro with `PROXY_AUTH_ROLE_HEADER` set. People without the admin role no longer reach user management, audit logs or reports through the proxy. Community already refused them. To give someone that access, add them to the group named in `PROXY_AUTH_ADMIN_ROLE`, or make them an administrator in Pulse if you use its roles.
 - **People may get different access at their next single sign-on (OIDC) sign-in, including administrator.** Some providers send a person's groups or email separately from the sign-in token. Pulse did not read them there before, and now it does. A group mapping that never worked can start to give its role, and people Pulse used to turn away may get in. Before you update, open **Settings → Security → Single Sign-On** and check the groups mapped to each role, above all `admin`, and the allowed groups, domains and emails.
-- **Everyone signs in again at least every 90 days.** Using Pulse still keeps you signed in, but no longer than 90 days after you last signed in. If you signed in longer ago than that, you sign in once after this update. This includes wall displays and other screens that stay signed in. Agents and API tokens are not affected.
+- **A browser sign-in lasts 24 hours, or 30 days with Remember me.** This has not changed, and using Pulse does not make it longer. What is new is a limit on the server: a copied sign-in cookie stops working 90 days after you signed in, even if something keeps using it. This includes wall displays and other screens that stay signed in. Agents and API tokens are not affected.
 - **An OIDC sign-in now finishes only in the browser that started it.** Most people won't notice. The browser must accept cookies from Pulse. If you open Pulse at a different address than the provider's redirect URL, Pulse first moves you to the redirect URL's address. If a proxy shows Pulse under a path without `/api/oidc/`, start at the redirect URL's address yourself. If the page says the sign-in attempt expired, start again from the Pulse sign-in page.
 - **A new address needs its password again.** When you change the address of a TrueNAS or vCenter connection, or the issuer of a single sign-on provider, enter its password, API key or client secret again. Connections you leave alone keep working. Scripts that change an address must send the secret too.
 - **API tokens that expire can do less.** They can't change single sign-on providers, and a token they create expires no later than they do. For automation that manages sign-in, use a full-access token without an expiry date. Agents you have already installed keep working.
@@ -149,6 +150,9 @@ Most people don't need to do anything. Check these if you use single sign-on, or
 
 - **A username alone no longer brings old roles to single sign-on.** This only matters if you gave someone roles under a plain username in Pulse 5 and they have not used single sign-on since. They sign in without those roles, and the log names the username. Give them their roles again in the user settings. Roles saved under an email address still move.
 - **A new address for a Proxmox cluster starts with a fresh member list.** When you change the address of a cluster connection, Pulse finds the members again from the new address. Set any custom member addresses and web links again. Names you chose are kept.
+- **Sign-in limits from Pulse 5 are carried over.** This only matters if you set `OIDC_ALLOWED_GROUPS`, `OIDC_ALLOWED_DOMAINS` or `OIDC_ALLOWED_EMAILS` for Pulse 5. If you already moved to Pulse 6, they apply once after this update, unless someone has changed the provider's limits since. If a person can't sign in after the update, check those settings and the limits in **Settings → Security → Single Sign-On**.
+- **`BACKEND_HOST` from Pulse 5 is carried over when you upgrade from Pulse 5.** Pulse keeps listening on that address. A server already on Pulse 6 still ignores it, and now logs a warning. To choose the address there, set `BIND_ADDRESS`.
+- **Patrol and the Assistant ask for approval before more commands.** Approve them in **Alerts → Actions**.
 - **Only administrators can join or split machines that Pulse shows as one.** Other people see an error if they choose **Split merged resource**.
 - **API tokens that expire can't change user roles.** For automation that manages users, use a full-access token without an expiry date. Agents you have already installed keep working.
 - **A reinstalled agent can't take over a connection that goes through another agent.** If a Proxmox connection reaches its server through an agent, and you install a new agent there, remove the old connection first. If Pulse can no longer reach the saved address, remove the connection or choose the agent in its settings. Connections that Pulse reaches directly are not affected.
@@ -189,6 +193,7 @@ This applies to Pulse Pro on Linux and in Proxmox containers. Docker images stil
 
 ### Connections and agents in v6.13.0
 
+- **Some Windows agents will start accepting commands.** This only matters if you turned on **Allow Pulse to run commands on this host**, or used `-EnableCommands`, when you installed the agent. The Windows service ignored that choice, so commands usually stayed off. Once they update, Pulse can run commands on those machines, as you chose. Agents installed for monitoring only don't change. To keep an agent to monitoring, open PowerShell as Administrator on that machine and run `$env:PULSE_ENABLE_COMMANDS = "false"`. Then, in the same window, run its update command from **Settings → Infrastructure → Agent Doctor**.
 - **TrueNAS connections without HTTPS now show a warning.** They keep working. Pulse may send their API key or password unencrypted, so turn on **Use HTTPS** if your TrueNAS supports it.
 - **Agents behind a reverse proxy are limited by their own address.** This applies if the proxy is listed in `PULSE_TRUSTED_PROXY_CIDRS`. Before, all agents behind one proxy shared a single limit on command connections.
 - **Organizations: Proxmox and email connections follow the organization's address limits.** This only matters if you use organizations. It applies when an organization owner or admin adds a connection, changes its address or imports a backup, when a setup script or agent registers a connection for the organization, and when a connection stops going through an agent. Those connections no longer use a web proxy. If one can be reached only through a proxy, ask an instance administrator to save it. These connections also need the Pulse agent to show temperatures, because Pulse no longer reads them over SSH. Connections you already have keep working.
@@ -199,6 +204,19 @@ This applies to Pulse Pro on Linux and in Proxmox containers. Docker images stil
 - **Only the person who runs the service can suspend an organization or lift a suspension.** This only matters if you host Pulse for other organizations. Organization owners and API tokens can no longer do either, and owners can't delete an organization while it is suspended. If a script uses a token for this, have it sign in with the administrator's user name and password. Open live pages of a suspended organization now stop updating within about 15 seconds.
 - **Check for existing suspensions before you update client workspaces.** An owner who suspended their own organization can't lift that any more. First run `upgrade.sh` without `--rollout-tenants`. Then run the new `suspension list` command, and lift any suspension you don't want to keep with `suspension lift`. After that, run `upgrade.sh --rollout-tenants`. `docs/MSP.md` in this release lists the commands.
 
+### Reports in v6.13.0 (Pro)
+
+- **Peaks in reports over several days may be higher.** They came from hourly or daily averages, so a short spike did not show. They now show the highest and lowest readings.
+- **Reports may list more alerts.** An alert that fired and cleared during the period was left out unless it cleared just before the report was made. Alerts that started after the period no longer appear.
+- **Availability for a past month no longer depends on what happened after it.** A machine that stopped in July could show as down for all of June.
+- **A metric with no data shows a dash, not 0%.**
+- **Scheduled reports print times in the schedule's time zone**, and every PDF names the zone it uses.
+- **A scheduled report missed by more than a day now shows as Failed.** Choose **Retry** to make it. A schedule also says when it left out a machine that Pulse no longer has.
+- **After a restart, Pulse waits three minutes before it makes a report that was due**, so machines have time to reconnect.
+
 ### Alerts that may start in v6.13.0
 
 - **A worn SSD on a Proxmox node may raise an alert.** This happens where disk monitoring is switched off for that Proxmox connection and a Pulse agent runs on the node. Pulse already showed the disk as critical but sent no alert. The disk may have been worn for a long time.
+- **A worn or failing SAS disk may raise an alert.** Pulse agents missed the wear of SAS SSDs with smartctl 7.4 and later, which Debian 13 and Proxmox VE 9 use. With smartctl older than 7.0, a SAS disk that predicted its own failure showed as unknown.
+- **Memory alerts may start for LXC containers on ZFS nodes.** This only affects containers that run their own Pulse agent. The agent took the node's ZFS cache off the container's memory use, so it could read 0%. It now shows the real figure.
+- **A problem with an md0 or md1 RAID array may raise an alert.** Pulse hid these two arrays on every Linux machine, because Synology and QNAP use the names for their system arrays. It now leaves them out only there.

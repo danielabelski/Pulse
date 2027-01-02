@@ -25,9 +25,78 @@ that same result. Successful reads retain their content and execution provenance
 
 ## Purpose
 
+### Same-named storages on different nodes are separate findings (1 January 2027)
+
+Every Proxmox node has a storage called `local`. Patrol records the node on a
+storage finding when it is filed, and findings on different resource IDs and
+different nodes are not merged for having the same name. A storage the nodes
+share carries no node, and a node's short and full names count as one node, so
+one pool listed under two IDs stays one finding. A finding without a node
+takes one only from a report on its own resource.
+
+### Findings keep their impact and context after a restart (1 January 2027)
+
+`AIFindingRecord` stores the impact statement, the earlier fix summary, the
+capacity forecast and the objective context along with the rest of a finding.
+The fields are optional, so older files load unchanged.
+`TestFindingKeepsEveryFieldAcrossARestart` fails for any new field that is
+neither saved nor listed there as worked out again.
+
+### A manual suppression rule also stops a resolved finding returning (1 January 2027)
+
+A rule used to block only findings that were new, so one raised before the
+rule came back after it was resolved. While a rule matches, a resolved finding
+stays resolved, with no regression counted and no message sent. Deleting the
+rule lets it return. A finding that is open when the rule is made stays open
+until it is resolved or dismissed.
+
+### List tools count every match and page in a fixed order (1 January 2027)
+
+`pulse_alerts` `action=resolved` filters, sorts newest first and then applies
+the advertised `limit` (default 100) and `offset`. Its `total` is the number
+of alerts that match the filters.
+
+`pulse_metrics` `type=disks` matches `instance` against the Proxmox connection
+a disk was read from, ignoring case, or one of its tags. Disks are ordered by
+ID before `limit` and `offset` apply.
+
+`pulse_storage` `backup_tasks` and `snapshots` read the newest 10,000 recovery
+points and count every match among them, whatever the page size. `backup_tasks`
+honours `offset`. `pulse_kubernetes` `deployments` counts every match too.
+
+`pulse_pmg` `mail_stats`, `queues` and `spam` without an `instance` answer for
+every mail gateway. Several gateways come back under `instances`, and one
+comes back in the same shape as before.
+
+### A tool call without arguments is an empty input (1 January 2027)
+
+Providers stream no argument text for a tool that needs none.
+`ProviderToolInputOrRaw` turns blank text into an empty object, and only
+malformed or cut text keeps the `raw` fallback, which the registry rejects.
+Anthropic requires `input` on every replayed `tool_use`, so an empty one is
+sent as `{}`.
+
+### An interrupted answer stays in the chat (1 January 2027)
+
+When the user stops an Assistant answer or its stream fails, the text already
+shown is saved as an assistant message, without the tool calls that never ran.
+Patrol and other unattended runs still keep nothing from an unfinished turn.
+
+### Approval clean-up, bounded log reads and empty tool input (1 January 2027)
+
+An approval request nobody answered leaves the saved file 24 hours after it expired; an answered one still leaves 24 hours after the decision. A pending request is never removed by clean-up. The rule that refuses reads which never end also recognises a follow flag combined with other short options, such as `journalctl -xef` and `docker logs -tf`. Letters that belong to an option's value are not flags, and a line count or a timeout still bounds the read. An Anthropic `tool_use` block that is sent back always carries `input`, as an empty object when the call had no arguments.
+
 ### Saved notes are replaced whole (24 December 2026)
 
 The knowledge store publishes each guest's notes with an atomic replace, so a failed write keeps the notes already saved.
+
+### Remembered notes are kept side by side (1 January 2027)
+
+`pulse_knowledge` `remember` has no title, so each different note is added
+beside the earlier ones through `Store.AddNote`. The same text in the same
+category is stored once. The resource keeps its stored name and type. Every
+note of a resource has its own ID, and files that hold a repeated ID are
+corrected when they are loaded, so a delete removes the note that was chosen.
 
 ### Agent capability node-configuration schema exposes PBS `verificationExpected` (21 December 2026)
 
@@ -39,6 +108,48 @@ Permanent service shutdown detaches Patrol history storage, stops its pending
 timer and waits for admitted writes before saving the final queued snapshot.
 Pausing Patrol leaves storage attached. The shutdown and in-flight save tests
 in `patrol_history_persistence_test.go` cover the ordering.
+
+### Concurrent use of AI stores and services
+
+Findings saves hold one save lock from snapshot to write, so an older snapshot
+cannot replace a newer one. A finding handed out by the store keeps its
+lifecycle rows: a later detection copies them before editing the last one.
+Proof: `internal/ai/findings_concurrency_test.go`.
+
+Patrol reads the unified finding callbacks and its start interval under the
+service lock, because both can be replaced while findings are recorded. Proof:
+`internal/ai/patrol_concurrency_test.go`.
+
+A budget refusal during a half-open circuit returns the trial run it took, so
+Patrol can try the provider again once there is budget. Proof:
+`internal/ai/patrol_circuit_budget_test.go`.
+
+AI usage saves are ordered the same way, so clearing or flushing the history
+waits for a save in progress. Proof: `internal/ai/cost/store_concurrency_test.go`.
+
+Learned feedback saves share one temporary file and run one at a time. Proof:
+`internal/ai/learning/store_concurrency_test.go`.
+
+Recording an alert in the unified store returns a copy, since a repeat of the
+alert updates the stored finding. Proof:
+`internal/ai/unified/alerts_concurrency_test.go`.
+
+Guest knowledge is handed out as a copy, so saving or deleting a note cannot
+change what a prompt or an API answer is reading. Proof:
+`internal/ai/knowledge/store_concurrency_test.go`.
+
+Approval cleanup removes unanswered requests 24 hours after they expire, as it
+does answered ones 24 hours after the decision. Proof:
+`internal/ai/approval/store_expired_cleanup_test.go`.
+
+Assistant and Patrol turns copy the tool executor and take the audit store,
+budget check and configuration under the service lock, so settings saved during
+a turn apply to the next one. Proof:
+`internal/ai/chat/service_concurrency_test.go`.
+
+Patrol readiness reads a copy of the configuration, because a mode change or
+Emergency Stop edits the stored one in place. Proof:
+`internal/ai/patrol_concurrency_test.go`.
 
 ### Host filesystem observations in Patrol checks
 
@@ -405,6 +516,16 @@ view of guest RAM and stays cache-inclusive and pressure-unknown, as do
 `TestPatrolAgentlessLXCListingMemoryIsPressure` checks both guest types through
 legacy and canonical read state.
 
+The anomalies endpoint, the anomaly check that can start a Patrol run, the forecast service (its overview and its Patrol
+context) and performance reports follow the same rule for readings marked
+`MayIncludeCache`: such memory raises no anomaly or forecast, and a report
+states the figure as information instead of advising more memory. Stored samples
+carry no source, so a report uses the guest's current one for its whole period.
+Both report narrators receive `memory_may_include_cache`.
+`guest_memory_cache_surfaces_test.go` and
+`TestFleetReportDoesNotCallCachedMemoryPressure` check these paths against a
+guest-agent reading of the same size.
+
 Legacy Assistant mode echo and stored-preference compatibility follow the
 [API settings contract](api-contracts.md#assistant-control_level-is-an-interactive-projection).
 
@@ -755,6 +876,9 @@ read must not become an invocation with no visible result on the way to Patrol
 or Assistant history. The adapter regression includes a `NO_AGENT` result and
 `success: false`, and provider serialization retains its existing narrower shape.
 
+Patrol analysis drops `<think>`, `<thought>` and `<|reasoning|>` blocks in any letter case without shifting the
+text around them, in every language. Proof: `internal/ai/patrol_ai_test.go`.
+
 Capturing a typed proposal does not create an action. The proposal response
 discloses that broker validation is still pending, without forcing the model to
 stop investigating. If the broker later refuses submission, the enterprise
@@ -771,6 +895,9 @@ control has one detail target and returns keyboard focus when closed. Merged too
 results use Assistant's shared expandable evidence component. Historical calls
 without an explicit result bit do not gain an inferred success/failure state.
 Resolution copy cannot infer manual review from `needs_attention` or `cannot_fix`.
+
+`PaginateAttentionDetails` returns an empty page for any page number past the end, however large. Proof:
+`internal/ai/attention_test.go`.
 
 The shared pricing table includes reviewed standard Gemini 3.8 Flash rates for
 the exact direct and OpenRouter routes. OpenRouter variants and aliases remain
@@ -958,8 +1085,13 @@ metrics target. The retained SQLite metrics store supplies the requested window
 across backend restarts. An available store error remains an error, with no
 silent downgrade to a shorter in-memory history. The in-memory-only adapter
 remains a compatibility boundary for installations without a retained store.
-Unscoped `pulse_metrics` performance and baseline paths still use their existing
-providers and are a modernization residual, not proof of retained-history coverage.
+Unscoped `pulse_metrics` performance reads every node, VM and system container
+by its source ID from the same retained store, in five-minute steps for a day
+and hourly steps for longer. Averages come from the steps and peaks are kept.
+The summary is keyed by canonical ID. Unscoped baseline paths still use their
+existing provider and are a modernization residual.
+A baseline read for one `resource_id` accepts the canonical ID and looks up the
+source ID the baseline was learned under.
 `TestPerformanceMetricsRetainedAcrossRestart` verifies native store coordinates,
 canonical response identity, node/agent/guest families, restart retention and
 store failure. The `node` get alias resolves to canonical `agent`, whose CPU
@@ -7318,6 +7450,11 @@ deliberately not propagated through the multi-report path; a
 narrator) rather than 51 (one per resource plus a fleet-level
 summary).
 
+A fleet payload row for a resource without samples carries `no_metrics`, so the
+narrator can say that nothing was measured instead of describing an idle machine
+from zeros. In `docs/AI.md`, a Patrol weekly summary missed by more than a day is
+marked Failed and can be retried; it is no longer skipped without a trace.
+
 Both the single-resource and fleet narrator system prompts also
 encode an explicit detection-boundary invariant: Pulse Patrol is the
 canonical detection layer, and the report narrators must function as
@@ -7376,9 +7513,10 @@ the compile-time `resourceMetricsTargetResolver` pin on the monitor adapter
 hold this behavior.
 
 Both modes return statistics with units, retained point counts, first/latest
-observation timestamps and the largest gap between returned points. Means are
-unweighted means of retained values, which may themselves be retention
-aggregates. Extrema retain bucket minima/maxima. Neither the requested range
+observation timestamps and the largest gap between returned points. Means, in
+reports too, weigh each retained value by the time it covers, because a long
+window mixes daily buckets with minute values for the latest hours. A value may
+itself be a retention aggregate. Extrema retain bucket minima/maxima. Neither the requested range
 nor the first-to-last span proves continuous coverage. Empty metrics remain an
 empty evidence map. Store errors and unavailable evidence capabilities return
 errors, never a healthy verdict or heuristic fallback. Fleet reads fail visibly
@@ -9411,6 +9549,8 @@ Proofs: `account_test.go` and `chatgpt_test.go`.
   - OpenRouter keeps its nested `reasoning.effort` payload (now accepting `"none"`).
   - Non-OpenRouter OpenAI-compatible endpoints (custom base URLs, compatible providers, and official/Azure OpenAI reasoning-family models) forward top-level `reasoning_effort` on both `Chat` and `ChatStream`. Direct DeepSeek and non-reasoning official/Azure models omit it proactively.
   - When an endpoint rejects `reasoning_effort` with HTTP `400` or `422` mentioning `reasoning_effort`, `OpenAIClient` strips `reasoning_effort`, retries once immediately without backoff, and records `reasoningEffortUnsupported` so later requests on that client omit it proactively (composing cleanly with `completionBudgetLearned`).
+  - The whole error body is read, since some servers name the field only in `param` or `loc`. Ollama's `/v1` refusals ("does not support thinking", "think value") count as a rejection too. Proof: `TestOpenAIRetriesWhenReasoningEffortIsRefusedIndirectly`.
+  - A Patrol run that still has no answer when the model has used up its answer allowance fails with cause `output_limit_reached` and points to **How much the model thinks**, not to the provider connection. Proof: `TestPatrolRuntimeFailureFromError_ExplainsOutputLimit`.
   - Native Ollama maps `ReasoningEffortNone` to `think: false` (and `"low"` for `gpt-oss`, which does not support disabling thinking). Claude subscription CLI maps `ReasoningEffortNone` to `--effort low`, while Codex forwards `model_reasoning_effort="none"`.
 - **Patrol runtime wiring (`internal/config/ai.go`, `internal/ai/chat/`, `internal/ai/patrol_preflight.go`, `internal/ai/patrol_model_readiness.go`):**
   - `AIConfig.PatrolReasoningEffort` (`patrol_reasoning_effort`, normalized via `NormalizePatrolReasoningEffort`) accepts `""` (default), `"none"`, `"low"`, `"medium"`, or `"high"`.
@@ -9770,6 +9910,28 @@ what a person accepted stays accepted. `LookAgainSoon` makes the next round due 
 `rememberContainers` records the host and name of a container when it is given to Patrol and right
 before an update starts, so one that is replaced before the next look of the follower is found.
 Proofs: `patrol_rounds_test.go`, `patrol_container_follow_test.go`.
+
+### AI settings saved while a provider answers (1 January 2027)
+
+A settings save that asks a provider about its models applies only what it
+changed to the settings stored when the answer arrives. Settings, sign-ins and
+usage saved meanwhile stay. Proof:
+`TestAISettingsSaveKeepsSettingsSavedWhileAProviderAnswered`.
+
+### A reloaded monitor keeps push, analysis and license (1 January 2027)
+
+Every reload builds a new monitor. It now gets the mobile push, the AI analysis
+of alerts and the license check that the first one got at startup, and request
+handlers read the current monitor under its lock. Proof:
+`TestReloadedMonitorKeepsPushAnalysisAndLicense` and
+`TestMonitorReadersDoNotRaceWithAReload`.
+
+### Assistant streams end with their handler (1 January 2027)
+
+The keepalive and progress writers of an Assistant stream end before its request
+handler returns. A write after that reaches a response the server has already
+recycled and can stop the whole process. Proof:
+`TestAssistantStreamsWriteNothingAfterTheyEnd`.
 
 ### Watches follow a reloaded monitor (25 December 2026)
 

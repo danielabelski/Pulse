@@ -234,6 +234,42 @@ func TestTemperatureCollector_ParseSensorsJSON_WrapperSMARTTemps(t *testing.T) {
 	assert.False(t, temp.LegacySensorsFormat)
 }
 
+// Chips and sensors arrive in a Go map, so each case is parsed often enough to
+// meet them in every order.
+func TestParseSensorsJSON_CPUReadingDoesNotDependOnSensorOrder(t *testing.T) {
+	tests := []struct {
+		name        string
+		input       string
+		wantPackage float64
+		wantMax     float64
+	}{
+		{"CPU sensor before mainboard chip", `{
+			"k10temp-pci-00c3": {"Tctl": {"temp1_input": 70}},
+			"nct6798-isa-0290": {"CPUTIN": {"temp2_input": 105}}
+		}`, 70, 70},
+		{"cores before mainboard chip", `{
+			"coretemp-isa-0000": {"Core 0": {"temp2_input": 51}},
+			"nct6798-isa-0290": {"CPUTIN": {"temp2_input": 105}}
+		}`, 0, 51},
+		{"mainboard chip without a CPU sensor", `{"nct6798-isa-0290": {"CPUTIN": {"temp2_input": 44}}}`, 44, 44},
+		{"hotter of two sockets", `{
+			"coretemp-isa-0000": {"Package id 0": {"temp1_input": 83}},
+			"coretemp-isa-0001": {"Package id 1": {"temp1_input": 48}}
+		}`, 83, 83},
+		{"unlabelled chip uses its first sensor", `{"it87-isa-0290": {"temp1": {"temp1_input": 41}, "temp2": {"temp2_input": 66}}}`, 41, 41},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 100; i++ {
+				temp, err := (&TemperatureCollector{}).parseSensorsJSON(tc.input)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantPackage, temp.CPUPackage, "parse %d package", i)
+				require.Equal(t, tc.wantMax, temp.CPUMax, "parse %d maximum", i)
+			}
+		})
+	}
+}
+
 func TestTemperatureCollector_ParseSensorsJSON_FlagsLegacyFormat(t *testing.T) {
 	t.Parallel()
 	tc := &TemperatureCollector{}
@@ -366,5 +402,75 @@ func TestTemperatureCollectorNonTemperatureInputIsNotTypedTemperature(t *testing
 		assert.Empty(t, got.Cores)
 		assert.Empty(t, got.NVMe)
 		assert.Empty(t, got.GPU)
+	}
+}
+
+// ssh starts a helper for a jump host, and the helper inherits ssh's output. It
+// can outlive ssh, for example while it waits for an unreachable jump host.
+func TestDefaultCommandRunnerDoesNotWaitForLeftoverHelper(t *testing.T) {
+	runner := &defaultCommandRunner{}
+
+	t.Run("command killed at its deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		_, err := runner.Run(ctx, "sh", "-c", "sleep 15 & sleep 15")
+		require.Error(t, err)
+		require.Less(t, time.Since(started), 10*time.Second)
+	})
+
+	t.Run("command finished", func(t *testing.T) {
+		started := time.Now()
+		output, err := runner.Run(t.Context(), "sh", "-c", "echo 42; sleep 15 &")
+		require.NoError(t, err)
+		require.Equal(t, "42\n", string(output))
+		require.Less(t, time.Since(started), 10*time.Second)
+	})
+}
+
+type sshTargetRecorder struct{ targets []string }
+
+func (r *sshTargetRecorder) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
+	r.targets = append(r.targets, args[len(args)-2])
+	return []byte(`{"coretemp-isa-0000": {"Package id 0": {"temp1_input": 47.0}}}`), nil
+}
+
+func TestCollectTemperatureConnectsToConfiguredHost(t *testing.T) {
+	t.Parallel()
+	for nodeHost, want := range map[string]string{
+		"https://[2001:db8::10]:8006":  "2001:db8::10",
+		"https://[2001:db8::10]/":      "2001:db8::10",
+		"[2001:db8::10]:8006":          "2001:db8::10",
+		"2001:db8::10":                 "2001:db8::10",
+		"https://192.0.2.10:8006":      "192.0.2.10",
+		"https://pve1.example:8006/ui": "pve1.example",
+		"http://pve1.example":          "pve1.example",
+		"pve1:8006":                    "pve1",
+		"pve1/ui":                      "pve1",
+		"pve1":                         "pve1",
+		"":                             "",
+	} {
+		if want == "" {
+			assert.Equal(t, want, extractHostname(nodeHost))
+			continue
+		}
+		dir := t.TempDir()
+		keyPath := dir + "/id_ed25519"
+		require.NoError(t, os.WriteFile(keyPath, []byte("dummy key"), 0o600))
+		tc := NewTemperatureCollectorWithPort("root", keyPath, 22)
+		hostKeys, err := NewKnownHostsManager(dir+"/known_hosts", WithKeyscanFunc(
+			func(_ context.Context, host string, _ int, _ time.Duration) ([]byte, error) {
+				return []byte(host + " ssh-ed25519 AAAA"), nil
+			}))
+		require.NoError(t, err)
+		tc.hostKeys = hostKeys
+		recorder := &sshTargetRecorder{}
+		tc.runner = recorder
+
+		temp, err := tc.CollectTemperature(context.Background(), nodeHost, "pve1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"root@" + want}, recorder.targets, nodeHost)
+		require.NotNil(t, temp)
+		assert.True(t, temp.Available, nodeHost)
 	}
 }
