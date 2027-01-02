@@ -143,7 +143,7 @@ const APPRISE_WRAPPED_VALUE_RE = /^(?:(["'`])(.+)\1|<([^<>]+)>)$/;
 const APPRISE_EMBEDDED_HTTP_URL_RE = /https?:\/\/[^\s"'`<>]+/gi;
 const APPRISE_PLACEHOLDER_TOKEN_RE = /<[a-z0-9_.-]+>|\{[a-z0-9_.-]+\}/i;
 const APPRISE_URL_PLACEHOLDER_HOST_RE =
-  /^(?:your[-_](?:apprise|server|host)(?:[-_][a-z0-9-]+)*|replace[-_]?me)(?:\.|$)/i;
+  /^(?:your[-_](?:apprise|server|host)(?:[-_][a-z0-9_-]+)?|replace[-_]?me)(?:\.|$)/i;
 const APPRISE_CONFIG_KEY_PLACEHOLDER_RE = /^(?:your[-_](?:config[-_]?)?key|replace[-_]?me)$/i;
 const APPRISE_NUMERIC_IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const APPRISE_UNSPECIFIED_HOST_RE = /^(?:0\.0\.0\.0|::|::ffff:(?:0\.0\.0\.0|0:0))$/i;
@@ -160,7 +160,7 @@ const APPRISE_RESERVED_API_KEY_HEADERS = new Set([
   'transfer-encoding',
 ]);
 const APPRISE_CONFIG_KEY_PATH_RE = /^\/?(notify|cfg|add|get)\/([^/?#\s]+)\/*$/i;
-const APPRISE_PLAIN_EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const APPRISE_PLAIN_EMAIL_RE = /^[^@\s]+@[^@.\s]+\.[^@\s]+$/;
 const APPRISE_TARGET_SCHEME_RE = /^(?:[a-zA-Z0-9._+-]+=)?[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
 
 const hasAppriseControlChar = (value: string): boolean =>
@@ -209,9 +209,36 @@ function parseAppriseOrigin(rawUrl: string): string | null {
   }
 }
 
+const isAppriseSlash = (ch: string): boolean => ch === '/';
+
+const trimTrailing = (value: string, match: (ch: string) => boolean): string => {
+  let end = value.length;
+  while (end > 0 && match(value[end - 1])) end -= 1;
+  return value.slice(0, end);
+};
+
+function stripTrailingApprisePath(rawUrl: string, segment: string, hasKey: boolean): string {
+  let end = rawUrl.length;
+  while (end > 0) {
+    if (rawUrl[end - 1] === '/') end -= 1;
+    else if (end >= 3 && rawUrl.slice(end - 3, end).toLowerCase() === '%2f') end -= 3;
+    else break;
+  }
+  let base = rawUrl.slice(0, end);
+  if (hasKey) {
+    const sepIdx = Math.max(base.lastIndexOf('/'), base.toLowerCase().lastIndexOf('%2f'));
+    if (sepIdx < 0) return rawUrl;
+    base = base.slice(0, sepIdx);
+  }
+  const lower = base.toLowerCase();
+  if (lower.endsWith(`/${segment}`)) return base.slice(0, -(segment.length + 1));
+  if (lower.endsWith(`%2f${segment}`)) return base.slice(0, -(segment.length + 3));
+  return rawUrl;
+}
+
 function appriseServerUrlKeepsOrigin(savedUrl: string, requestedUrl: string): boolean {
-  const saved = savedUrl.trim().replace(/\/+$/, '');
-  const requested = requestedUrl.trim().replace(/\/+$/, '');
+  const saved = trimTrailing(savedUrl.trim(), isAppriseSlash);
+  const requested = trimTrailing(requestedUrl.trim(), isAppriseSlash);
   if (!saved) return false;
   return (
     saved === requested ||
@@ -245,7 +272,7 @@ function validateAppriseServerUrl(
       const matches = trimmed.match(APPRISE_EMBEDDED_HTTP_URL_RE);
       const suggestedUrl =
         matches?.length === 1
-          ? resolveSuggestedAppriseUrl(matches[0].replace(/[),.;:]+$/, ''))
+          ? resolveSuggestedAppriseUrl(trimTrailing(matches[0], (ch) => /[),.;:]/.test(ch)))
           : undefined;
       if (suggestedUrl) {
         return {
@@ -338,7 +365,7 @@ function validateAppriseServerUrl(
     };
   }
 
-  const bareHost = host.replace(/^\[|\]$|\.+$/g, '');
+  const bareHost = trimTrailing(host.replace(/^\[|\]$/g, ''), (ch) => ch === '.');
   if (APPRISE_UNSPECIFIED_HOST_RE.test(bareHost)) {
     return {
       message:
@@ -384,11 +411,11 @@ export function getAlertDestinationsAppriseServerUrlNotice(
     return null;
   }
 
-  const normalizedPath = decodeApprisePart(parsed.pathname).replace(/\/+$/, '');
+  const normalizedPath = trimTrailing(decodeApprisePart(parsed.pathname), isAppriseSlash);
   const endpointOnlyMatch = /\/(notify|cfg|add|get|details|status)$/i.exec(normalizedPath);
   if (endpointOnlyMatch) {
     const segment = endpointOnlyMatch[1].toLowerCase();
-    const stripped = trimmed.replace(new RegExp(`(?:\\/|%2f)${segment}(?:\\/|%2f)*$`, 'i'), '');
+    const stripped = stripTrailingApprisePath(trimmed, segment, false);
     return {
       message: `Use the base Apprise server URL without /${segment}. Pulse appends /notify (or /notify/<config key>) automatically.`,
       ...(stripped && stripped !== trimmed
@@ -399,11 +426,9 @@ export function getAlertDestinationsAppriseServerUrlNotice(
   const keyedPathMatch = /\/(notify|cfg|add|get)\/([^/]+)$/i.exec(normalizedPath);
   if (keyedPathMatch) {
     const [, rawSegment, key] = keyedPathMatch;
-    const isNotify = rawSegment.toLowerCase() === 'notify';
-    const stripped = trimmed.replace(
-      new RegExp(`(?:\\/|%2f)${rawSegment}(?:\\/|%2f)[^/?#]+(?:\\/|%2f)*$`, 'i'),
-      '',
-    );
+    const segment = rawSegment.toLowerCase();
+    const isNotify = segment === 'notify';
+    const stripped = stripTrailingApprisePath(trimmed, segment, true);
     return {
       message: isNotify
         ? 'Pulse appends /notify/<config key> automatically. Use only the base Apprise server URL here and set Config key below.'
@@ -460,8 +485,8 @@ export function getAlertDestinationsAppriseConfigKeyIssue(
   }
   if (APPRISE_HTTP_SCHEME_RE.test(trimmed)) {
     try {
-      const match = /\/(?:notify|cfg|add|get)\/([^/?#]+)\/*$/i.exec(
-        decodeApprisePart(new URL(trimmed).pathname),
+      const match = /\/(?:notify|cfg|add|get)\/([^/?#]+)$/i.exec(
+        trimTrailing(decodeApprisePart(new URL(trimmed).pathname), isAppriseSlash),
       );
       if (match?.[1]) {
         return suggestAppriseConfigKey(
@@ -480,7 +505,7 @@ export function getAlertDestinationsAppriseConfigKeyIssue(
       pathMatch[2],
     );
   }
-  const edgeTrimmed = trimmed.replace(/^\/+|\/+$/g, '');
+  const edgeTrimmed = trimTrailing(trimmed.replace(/^\/+/, ''), isAppriseSlash);
   if (trimmed !== edgeTrimmed && isValidAppriseConfigKeyValue(edgeTrimmed)) {
     return suggestAppriseConfigKey(
       'Enter only the config key without leading or trailing slashes.',

@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "base_sha": "e1853868f3ea47d2d44147bf501361e85630c00d",
+  "verified_at": "2027-01-02T20:49:13Z",
+  "result": "passed",
+  "changed_paths": [
+    "frontend-modern/src/utils/alertDestinationsPresentation.ts"
+  ],
+  "content_sha256": {
+    "frontend-modern/src/utils/alertDestinationsPresentation.ts": "d70c7a98b628abd84bdd27fe9ff9e044b3f35e2ec98d96d3f569a7cb555da8c5"
+  },
+  "routes": [
+    "/alerts/notifications#apprise-notifications"
+  ],
+  "viewports": [
+    {
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "states": [
+    "Production Vite build verified via pulse-worker-browser across desktop light/dark (1440x900) and phone light/dark (390x844) with 0 console errors, 0 page errors, and 0px horizontal overflow; all 8 captured PNGs natively inspected.",
+    "Apprise HTTP mode with placeholder Server URL host (https://your-apprise-server-1.example.com:8000), web UI config key prefix (/cfg/homelab), reserved HTTP header (Content-Type), and bare email delivery target (alerts@example.com).",
+    "Apprise HTTP mode with encoded web UI /apprise%2Fcfg%2Fops%2F path pasted into Server URL and blank Config key."
+  ],
+  "interactions": [
+    "Navigated to /alerts/notifications#apprise-notifications and confirmed placeholder host (https://your-apprise-server-1.example.com:8000), /cfg/homelab config key, reserved Content-Type header, and bare email target show inline validation banners with Use \"homelab\" button and Send test disabled.",
+    "Entered https://apprise.internal:8000/apprise%2Fcfg%2Fops%2F in Server URL, clicked Move key to Config key, and confirmed linear-time repair to https://apprise.internal:8000/apprise + Config key ops with 0 alerts and Send test enabled.",
+    "Entered adversarial ReDoS inputs in browser (https://your-apprise + 35x '-a' + !:8000 and a@ + 4000x '.' + !) and confirmed 20 ms / 33 ms linear-time completion with 0 console/page errors.",
+    "Entered curl -X POST https://apprise.internal:8000/notify/ops, clicked Use URL, and verified extraction to https://apprise.internal:8000/notify/ops followed by Move key to Config key notice."
+  ]
+}
